@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.2
+> 当前版本：1.3.0.3
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,12 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.3（2026-12-02）
+
+- ⚠️ **重要修复：微信 4.2.1.11 cfg 主密钥提取。** 从 4.2.0.53 沿用的 `global_config` 地标 + 指针链在 4.2.1.11 彻底失效——`pos-0x138` 处不再是指针而是 ASCII 配置文本。cfg 对象改由**全局单例**定位（固定 RVA `0xbcfbce8` → `[singleton+0x068]` → cfg）。主密钥密文移至 `cfg+0x2F8`（长字符串，数据在堆）；图片摘要掩码仍在 `cfg+0x2B8`。从 DLL movabs 簇提取三组 XOR 材料逐一尝试，`_looks_like_hex_text` 过滤掉摘要掩码，页 1 HMAC 校验确认真主密钥。旧版本链（地标 + `CFG_PTR_BACKS`、mgr 单例）保留为回退。（#23、#65）
+- **合并 PR #65**（NothingFumo）：4.2.0.13 cfg 密钥恢复——多簇候选提取（`(材料, 密文偏移)` 对）、`_looks_like_hex_text` 摘要掩码过滤、分块读镜像、`bytes.rfind` 地标扫描、`validate` 回调（页 1 HMAC）消歧候选。
+- 验证：`tests/` 118/118；`tools/selftest.py` 561/1（唯一红项为无关的实时 OCR `get_sessions` UI 测试，非密钥提取回归）；`tools/test_database_binding.py` 16/16、`test_db_path_root.py` 43/43、`test_db_shard.py` 46/46（含真机 filehelper 947 行分片合并）。微信 4.2.1.11 真机：主密钥提取成功，24/24 库密钥派生，filehelper 消息读取正常（图片消息发送者信息正确）。
 
 ### v1.3.0.2（2026-11-24）
 

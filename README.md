@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.2 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53)
+> **Current version:** 1.3.0.3 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.3 (2026-12-02)
+
+- ⚠️ **Important fix: WeChat 4.2.1.11 cfg master-key extraction.** The `global_config` landmark + pointer chain that worked through 4.2.0.53 is completely broken in 4.2.1.11 — the field at `pos-0x138` is now ASCII config text, not a pointer. The cfg object is now located via a **global singleton** at a fixed RVA (`0xbcfbce8` → `[singleton+0x068]` → cfg). The master-key cipher moved to `cfg+0x2F8` (long string, data in heap); the image-digest mask stays at `cfg+0x2B8`. Three XOR key materials are extracted from the DLL movabs cluster and tried in order; the `_looks_like_hex_text` filter skips the digest mask, and page-1 HMAC validation confirms the real master key. Older-version chains (landmark + `CFG_PTR_BACKS`, mgr singleton) are retained as fallbacks. (#23, #65)
+- **Merged PR #65** (NothingFumo): 4.2.0.13 cfg key recovery — multi-cluster candidate extraction (`(material, cipher_off)` pairs), `_looks_like_hex_text` digest-mask filter, chunked module read, `bytes.rfind` landmark scan, and `validate` callback (page-1 HMAC) for candidate disambiguation.
+- Validation: `tests/` 118/118; `tools/selftest.py` 561/1 (sole failure is the unrelated live-OCR `get_sessions` UI test, not a key-extraction regression); `tools/test_database_binding.py` 16/16, `test_db_path_root.py` 43/43, `test_db_shard.py` 46/46 (incl. real-machine filehelper 947-row shard merge). Live on WeChat 4.2.1.11: master key extracted, 24/24 DB keys derived, filehelper messages read (image messages with correct sender).
 
 ### v1.3.0.2 (2026-11-24)
 

@@ -70,6 +70,9 @@ CFG_OFFSET = 0x68                 # v18 → cfg 指针偏移(版本敏感)
 CFG_DWORD_OFF = 0x40              # cfgDword(图片密钥派生源)
 CFG_WXID_OFF = 0x48               # wxId std::string
 CFG_CIPHER_OFF = 0x2B8            # dbKey 密文 std::string
+# 4.2.1.11: cfg 对象改由全局单例直取（global_config 地标链已失效）
+CFG_SINGLETON_RVA = 0xbcfbce8      # 4.2.1.11: 全局单例槽 RVA（版本敏感，静态重采）
+CFG_SING_OFF = 0x068              # 4.2.1.11: cfg 对象在单例内的偏移
 
 MSG_TYPE_NAMES = {
     1: "文本",
@@ -459,42 +462,54 @@ def extract_master_key_from_cfg(
         image = b"".join(chunks)
         if not image:
             return None
-        # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)。
-        # bytes.rfind 走 C 层，避免对 200MB 映像做 Python 逐 8 字节循环。
-        pos = -1
-        phase = (len(image) - 8) % 8
-        search_end = len(image)
-        while True:
-            idx = image.rfind(CFG_LANDMARK, 0, search_end)
-            if idx < 0:
-                break
-            size_off = idx + 16
-            if (size_off % 8 == phase and size_off + 12 <= len(image)
-                    and struct.unpack_from("<I", image, size_off)[0] == len(CFG_LANDMARK)):
-                cap = struct.unpack_from("<I", image, size_off + 8)[0]
-                if cap and (cap | 0xF) == 0xF:
-                    pos = size_off
-                    break
-            search_end = idx
-        if pos < 0:
-            return None
-        # 指针链: v18 = *(base + pos - off); cfg = *(v18 + CFG_OFFSET)
-        # 4.1.10.31 用 0x130，4.1.7+/4.2.0.13 用 0x138，按候选自适应。
+        # 4.2.1.11 单例链：全局单例槽 → [singleton+0x068] → cfg（地标链已失效）
         cfg = 0
-        for back in CFG_PTR_BACKS:
-            v18_buf = read(base + pos - back, 8)
-            if not v18_buf:
-                continue
-            v18 = struct.unpack_from("<Q", v18_buf)[0]
-            if not v18:
-                continue
-            cfg_buf = read(v18 + CFG_OFFSET, 8)
-            if not cfg_buf:
-                continue
-            cand = struct.unpack_from("<Q", cfg_buf)[0]
-            if 0x10000 <= cand < 0x800000000000:
-                cfg = cand
-                break
+        sg_buf = read(base + CFG_SINGLETON_RVA, 8)
+        if sg_buf:
+            singleton = struct.unpack_from("<Q", sg_buf)[0]
+            if 0x10000 <= singleton < 0x800000000000:
+                cfg_ptr_buf = read(singleton + CFG_SING_OFF, 8)
+                if cfg_ptr_buf:
+                    cand = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                    if 0x10000 <= cand < 0x800000000000:
+                        cfg = cand
+        # 地标链（4.1.x / 4.2.0.x）：单例链未命中时回退
+        if not cfg:
+            # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)。
+            # bytes.rfind 走 C 层，避免对 200MB 映像做 Python 逐 8 字节循环。
+            pos = -1
+            phase = (len(image) - 8) % 8
+            search_end = len(image)
+            while True:
+                idx = image.rfind(CFG_LANDMARK, 0, search_end)
+                if idx < 0:
+                    break
+                size_off = idx + 16
+                if (size_off % 8 == phase and size_off + 12 <= len(image)
+                        and struct.unpack_from("<I", image, size_off)[0] == len(CFG_LANDMARK)):
+                    cap = struct.unpack_from("<I", image, size_off + 8)[0]
+                    if cap and (cap | 0xF) == 0xF:
+                        pos = size_off
+                        break
+                search_end = idx
+            if pos < 0:
+                return None
+            # 指针链: v18 = *(base + pos - off); cfg = *(v18 + CFG_OFFSET)
+            # 4.1.10.31 用 0x130，4.1.7+/4.2.0.13 用 0x138，按候选自适应。
+            for back in CFG_PTR_BACKS:
+                v18_buf = read(base + pos - back, 8)
+                if not v18_buf:
+                    continue
+                v18 = struct.unpack_from("<Q", v18_buf)[0]
+                if not v18:
+                    continue
+                cfg_buf = read(v18 + CFG_OFFSET, 8)
+                if not cfg_buf:
+                    continue
+                cand = struct.unpack_from("<Q", cfg_buf)[0]
+                if 0x10000 <= cand < 0x800000000000:
+                    cfg = cand
+                    break
         if not cfg:
             return None
         # cfgDword + wxId
@@ -613,6 +628,34 @@ def extract_image_key_seed(pid: int) -> Optional[Tuple[int, Optional[str]]]:
                             ).decode("ascii", errors="replace")
                             if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
                                 digest_hex = None
+
+        # ── 4.2.1.11 单例链：全局单例 → [singleton+0x068] → cfg → 摘要 ──
+        if cfg_dword is None:
+            sg_buf = _read(dll_base + CFG_SINGLETON_RVA, 8)
+            if sg_buf:
+                singleton = struct.unpack_from("<Q", sg_buf)[0]
+                if 0x10000 < singleton < 0x7FFFFFFFFFFF:
+                    cfg_ptr_buf = _read(singleton + CFG_SING_OFF, 8)
+                    if cfg_ptr_buf:
+                        cfg = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                        if 0x10000 < cfg < 0x7FFFFFFFFFFF:
+                            n_val = _read_q(cfg + 0x40)
+                            if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                                cfg_dword = n_val
+                            sb = _read(cfg + 0x2B8, 48)
+                            if sb:
+                                sptr = struct.unpack_from("<Q", sb, 0)[0]
+                                slen = struct.unpack_from("<Q", sb, 16)[0]
+                                if sptr and 0 < slen <= 256:
+                                    masked = _read(sptr, min(slen, 64))
+                                    xor_mat = _extract_movabs_xor_key(dll_path)
+                                    if masked and xor_mat:
+                                        digest_hex = bytes(
+                                            b ^ xor_mat[i % 32]
+                                            for i, b in enumerate(masked)
+                                        ).decode("ascii", errors="replace")
+                                        if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
+                                            digest_hex = None
 
         # ── 旧链回退（4.1.x / 4.2.0.11）：global_config 地标 + 自适应 CFG_PTR_BACKS ──
         if cfg_dword is None:
