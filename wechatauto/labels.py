@@ -897,6 +897,7 @@ class LabelOps:
             now = self.find_label(label, op.get("win")) if op["ok"] else None
             out["count_after"] = now["count"] if now else None
             if now is None or now["count"] <= count_before:
+                out["ok"] = False
                 out["verified"] = False
                 out["reason"] = "count-unchanged：点了完成但标签行上的人数没变"
             else:

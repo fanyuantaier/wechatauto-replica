@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.3 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
+> **Current version:** 1.3.0.4 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,13 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.4 (2026-12-12)
+
+- **Fixed ten defects reported in issue #67.** Message listening no longer drops the first message of a session discovered at runtime; connection-level callback errors now reach `db.Listener` so its retry path can run (the wrappers no longer swallow them and advance the watermark); calling `GetAllMessage` / `GetNewMessage` / `GetMessageById` / `GetMessageByHash` / `GetLastMessage` before `ChatWith()` now raises a clear `RuntimeError` instead of recursing to `RecursionError`.
+- **`AutoFileDownloader`** now accepts both Chinese message type names and the 4.2.x composite `local_type` (e.g. `(6<<32)|49`), so the automatic file/image download path no longer silently no-ops. Fixed the `default_kind` → `kind` keyword mismatch in `MomentObserver.capture()`, a call to a nonexistent `detect_image_key` helper, and `LabelOps.add_members(verify=True)` returning `ok=True` when verification failed.
+- **Database robustness:** WAL merge now stops at the last committed frame (uncommitted tail frames are excluded) and retries three times; the zstd "module missing" sentinel is consistent (`None` on every call); attachment/voice self-sender checks resolve the per-shard `Name2Id` mapping instead of hard-coding `real_sender_id == 2`.
+- Verification: `tests/` 118/118; all 18 `tools/test_*.py` suites green; selftest offline groups 449/449 and full run green except the live-OCR `sessions` group, whose session names are themselves OCR-unstable filenames. Ten new `issue67` regression checks added.
 
 ### v1.3.0.3 (2026-12-02)
 

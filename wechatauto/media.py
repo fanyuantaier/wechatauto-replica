@@ -431,8 +431,7 @@ class MediaDownloader:
         # 1) XOR: 模板文件尾众数统计
         xor_key = self._get_xor_key(templates)
         if xor_key is None:
-            dat = self._dbg_last_dat()
-            xor_key = self._derive_xor_key(dat) if dat else 0x88
+            xor_key = 0x88
         # 2) AES: cfgDword 派生优先
         derived = self._derive_cfg_key()
         if derived:
@@ -2079,17 +2078,23 @@ class MediaDownloader:
         if not rows:
             return []
         known, idx = self._voice_index(user)
+        own = ((getattr(self.db, 'get_self_info', lambda: {})() or {})
+               .get('username', ''))
         out = []
         for r in rows:
             svr = str(r.get("server_id") or "")
             ds = r.get("download_status")
             size = idx.get(svr, 0)
             reason = self._voice_reason(svr, size, ds, known)
+            sender = r.get("sender_username") or r.get("self_sent")
+            if sender is None and getattr(self.db, 'sender_username', None):
+                sender = self.db.sender_username(
+                    r.get("shard", ''), r.get("real_sender_id"))
             out.append({
                 "local_id": r.get("local_id"),
                 "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": r.get("real_sender_id") == 2,
+                "self_sent": bool(sender) and sender == own,
                 "download_status": ds,
                 "available": reason == "ok",
                 "bytes": size,
@@ -2110,14 +2115,20 @@ class MediaDownloader:
                     "download_status": None, "server_id": None,
                     "self_sent": False, "create_time": None}
         known, idx = self._voice_index(user)
+        own = ((getattr(self.db, 'get_self_info', lambda: {})() or {})
+               .get('username', ''))
         r = rows[0]
         svr = str(r.get("server_id") or "")
         size = idx.get(svr, 0)
         ds = r.get("download_status")
         reason = self._voice_reason(svr, size, ds, known)
+        sender = r.get("sender_username") or r.get("self_sent")
+        if sender is None and getattr(self.db, 'sender_username', None):
+            sender = self.db.sender_username(
+                r.get("shard", ''), r.get("real_sender_id"))
         return {"local_id": r.get("local_id"), "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": r.get("real_sender_id") == 2,
+                "self_sent": bool(sender) and sender == own,
                 "download_status": ds, "available": reason == "ok",
                 "bytes": size, "reason": reason}
 

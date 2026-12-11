@@ -758,7 +758,7 @@ def _get_zstd_module():
     """
     global _ZSTD_MODULE
     if _ZSTD_MODULE is not None:
-        return _ZSTD_MODULE
+        return None if _ZSTD_MODULE is False else _ZSTD_MODULE
     for mod_name in ("zstandard", "zstd"):
         try:
             _ZSTD_MODULE = __import__(mod_name)
@@ -1793,7 +1793,7 @@ class WeChatDB:
                 if wal_path and wal_size > self.WAL_HEADER_SZ:
                     merged = tmp + ".wal"
                     ok_wal = False
-                    for attempt in (1, 3):
+                    for attempt in range(1, 4):
                         try:
                             shutil.copyfile(best, merged)
                             got = self._merge_wal(merged, wal_path, key, 0)
@@ -1865,7 +1865,20 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                # 第一遍只找最后一个「salt 匹配且带提交标记」的帧：帧头 [4:8]
+                # 非 0 表示它结束了一个事务。之后的帧属于未提交事务，合进去会用
+                # 半截页覆盖主库；quick_check 虽能事后发现，但会白白全量重建。
+                # 一个提交帧都找不到时保留旧的「全合并」行为，兼容异常 WAL。
+                last_commit = -1
                 for i in range(from_frame, n):
+                    wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
+                    hdr = wal.read(24)
+                    if len(hdr) < 24:
+                        break
+                    if hdr[8:16] == wal_salt and struct.unpack(">I", hdr[4:8])[0]:
+                        last_commit = i
+                merge_end = last_commit + 1 if last_commit >= 0 else n
+                for i in range(from_frame, merge_end):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
@@ -3377,10 +3390,22 @@ class Listener:
         """
         self._all_callback = callback
         self._discover_new = discover
+        # 运行中 discover 到新会话时的水位基线：取当前所有会话最新 sort_seq 的
+        # 最大值。设为 0 会让刚上浮的 500 名之外老会话重放全部历史；用全局基线
+        # 则新会话此后第一条新消息（sort_seq 必然更大）仍会触发回调。
+        baseline = 0
         for s in self.db.get_sessions(limit=500):
-            self._add_global(s["username"])
+            try:
+                msgs = self.db.get_messages(s["username"], limit=1)
+                if msgs:
+                    baseline = max(baseline, int(msgs[0]["sort_seq"]))
+            except Exception:
+                pass
+        self._discover_baseline = baseline
+        for s in self.db.get_sessions(limit=500):
+            self._add_global(s["username"], use_baseline=False)
 
-    def _add_global(self, user: str) -> None:
+    def _add_global(self, user: str, use_baseline: bool = True) -> None:
         """把全局回调挂到某个会话上。
 
         注意**不能**因为「这个会话已经有回调」就跳过：``add_listener`` 是往列表
@@ -3395,7 +3420,12 @@ class Listener:
         existing = self._callbacks.get(user)
         if existing is not None and cb in existing:
             return
-        self.add_listener(user, cb)
+        baseline = getattr(self, '_discover_baseline', None) if use_baseline else None
+        if not getattr(self, '_discover_new', False) or baseline is None:
+            self.add_listener(user, cb)
+            return
+        self._callbacks.setdefault(user, []).append(cb)
+        self._watermark[user] = baseline
 
     @property
     def watermark(self) -> Dict[str, int]:

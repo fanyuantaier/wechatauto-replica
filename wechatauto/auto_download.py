@@ -38,7 +38,7 @@ import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from .db import Listener
+from .db import MSG_TYPE_NAMES, Listener
 from .logger import wxlog
 from .media import MediaDownloader
 
@@ -180,11 +180,20 @@ class AutoFileDownloader:
 
     def _on_msg(self, msg: dict, listener) -> None:
         """db.Listener 回调：命中目标类型就尝试下载。"""
-        mt = msg.get("local_type", msg.get("type"))
+        mt = msg.get("local_type")
+        if mt is None:
+            name = msg.get("type")
+            by_name = {n: code for code, n in MSG_TYPE_NAMES.items()}
+            mt = by_name.get(name)
+            if mt is None:
+                return
+            mt &= 0xFFFFFFFF
         try:
             mt = int(mt)
         except (TypeError, ValueError):
             return
+        if mt > 0xFFFFFFFF:
+            mt &= 0xFFFFFFFF
         if mt not in self.types:
             return
         user = msg.get("username") or msg.get("user") or ""

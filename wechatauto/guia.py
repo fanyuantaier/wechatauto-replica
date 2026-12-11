@@ -2642,8 +2642,9 @@ class WeChatGUI:
                                 before_seq: int = 0) -> bool:
         try:
             db = self._get_db()
+            own = db.get_self_info()['username']
             if not who:
-                who = db.get_self_info()['username']
+                who = own
             else:
                 hits = db.search_contact(who)
                 if hits:
@@ -2660,7 +2661,9 @@ class WeChatGUI:
             while time.time() < deadline:
                 # 优先：发送后出现了 sort_seq 更大的同类型消息（图片消息无文件名，只能靠它）
                 for m in db.get_new_messages(who, since_seq=before_seq, limit=8):
-                    if m.get('sender_id') != 2 or m.get('type') != expect_type:
+                    sender = m.get('sender_username') or db.sender_username(
+                        m.get('shard', ''), m.get('sender_id'))
+                    if sender != own or m.get('type') != expect_type:
                         continue
                     # 文件消息再做文件名匹配，图片消息仅凭类型+时序
                     if is_image:

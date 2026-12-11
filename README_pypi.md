@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.3
+> 当前版本：1.3.0.4
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,13 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.4（2026-12-12）
+
+- **修复 issue #67 报告的 10 项缺陷。** 监听：`add_all(discover=True)` 运行中新发现的会话不再漏掉首条消息；单会话与全局回调包装器不再吞掉用户回调异常，`db.Listener` 的重试机制得以生效；未先 `ChatWith()` 就调用五个消息读取方法时改为明确的 `RuntimeError`，不再自递归到 `RecursionError`。
+- **`AutoFileDownloader` 兼容中文消息类型名与 4.2.x 复合 `local_type`**（如 `(6<<32)|49`），自动下载不再静默失效；修正 `MomentObserver.capture()` 传给 `export()` 的关键字错配、`detect_image_key()` 调用不存在方法、`LabelOps.add_members(verify=True)` 校验失败却返回 `ok=True`。
+- **数据库稳健性：** WAL 合并只到最后一个提交帧（排除未提交尾帧）、重试改为 3 次；zstd 缺包哨兵统一为 `None`；附件/语音的"自己发送"判定改按分片 `Name2Id` 解析，不再写死 `real_sender_id == 2`。
+- 验证：`tests/` 118/118；18 套 `tools/test_*.py` 全绿；selftest 离线组 449/449、全量除实时 OCR `sessions` 组外全绿（该组会话名本身就是 OCR 不稳定的文件名）。新增 10 条 `issue67` 回归检查。
 
 ### v1.3.0.3（2026-12-02）
 
@@ -1130,7 +1137,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.2 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53)
+> **Current version:** 1.3.0.4 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1333,6 +1340,17 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.4 (2026-12-12)
+
+- **Fixed ten defects reported in issue #67.** Message listening no longer drops the first message of a session discovered at runtime; callback errors now reach `db.Listener` so its retry path can run; calling message readers before `ChatWith()` raises a clear `RuntimeError` instead of recursing.
+- **`AutoFileDownloader`** accepts Chinese type names and the 4.2.x composite `local_type`; fixed the `default_kind` → `kind` mismatch in `MomentObserver.capture()`, a nonexistent `detect_image_key` helper call, and `LabelOps.add_members(verify=True)` returning `ok=True` on failed verification.
+- **Database robustness:** WAL merge stops at the last committed frame and retries three times; zstd-missing sentinel is consistently `None`; attachment/voice self-sender checks use the per-shard `Name2Id` mapping instead of hard-coded `real_sender_id == 2`.
+- Verification: `tests/` 118/118; all 18 `tools/test_*.py` suites green; selftest offline groups 449/449 (10 new `issue67` checks).
+
+### v1.3.0.3 (2026-12-02)
+
+- **Important fix: WeChat 4.2.1.11 cfg master-key extraction.** The 4.2.0.x landmark chain is broken in 4.2.1.11; the cfg object is now located through a global singleton at a fixed RVA, with the master-key cipher at `cfg+0x2F8` and the image-digest mask at `cfg+0x2B8`. Older-version chains remain as fallbacks. Merged PR #65. (#23, #65)
 
 ### v1.3.0.2 (2026-11-24)
 

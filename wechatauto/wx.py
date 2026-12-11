@@ -1503,12 +1503,8 @@ class WeChat(Chat, Listener):
         self_wxid = self._db.get_self_info()['username']
 
         def _wrapper(row: dict, listener) -> None:
-            try:
-                msg = _db_row_to_message(row, chat, self_wxid, self._db)
-                callback(msg, chat)
-            except Exception:
-                import traceback
-                wxlog.debug(f'监听消息回调发生错误：{traceback.format_exc()}')
+            msg = _db_row_to_message(row, chat, self_wxid, self._db)
+            callback(msg, chat)
 
         return _wrapper
 
@@ -1586,24 +1582,20 @@ class WeChat(Chat, Listener):
         self_wxid = self._db.get_self_info()['username']
 
         def _wrap(row: dict, listener) -> None:
-            try:
-                username = row.get('username', '') or ''
-                chat = self._all_chat_cache.get(username)
-                if chat is None:
-                    try:
-                        nick = self._db.get_nickname(username) or ''
-                    except Exception:
-                        nick = ''
-                    chat = _AllMessageChat(
-                        username, nick,
-                        factory=lambda who: Chat(who, self._gui, self._db),
-                        db=self._db)
-                    self._all_chat_cache[username] = chat
-                msg = _db_row_to_message(row, chat, self_wxid, self._db)
-                callback(msg, chat)
-            except Exception:
-                import traceback
-                wxlog.debug(f'全局监听回调发生错误：{traceback.format_exc()}')
+            username = row.get('username', '') or ''
+            chat = self._all_chat_cache.get(username)
+            if chat is None:
+                try:
+                    nick = self._db.get_nickname(username) or ''
+                except Exception:
+                    nick = ''
+                chat = _AllMessageChat(
+                    username, nick,
+                    factory=lambda who: Chat(who, self._gui, self._db),
+                    db=self._db)
+                self._all_chat_cache[username] = chat
+            msg = _db_row_to_message(row, chat, self_wxid, self._db)
+            callback(msg, chat)
 
         self._listen_all_callback = callback
         self._listen_all_wrapper = _wrap
@@ -1737,7 +1729,9 @@ class WeChat(Chat, Listener):
     # -- 消息读取（委托给当前打开的会话）----------------------------------
 
     def _cur(self) -> 'Chat':
-        return self._current_chat if self._current_chat is not None else self
+        if self._current_chat is None:
+            raise RuntimeError('尚未打开会话，请先调用 ChatWith()')
+        return self._current_chat
 
     def GetAllMessage(self) -> List['Message']:
         """获取当前打开会话的最近 50 条消息。"""

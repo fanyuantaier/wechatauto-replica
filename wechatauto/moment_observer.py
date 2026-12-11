@@ -215,7 +215,7 @@ class MomentObserver:
                         nick = item["publisher"]
                         break
             results = self.export_new(new, tid=tid, nickname=nick,
-                                      default_kind=default_kind)
+                                      kind=default_kind)
             for r in results:
                 status = r.get("status")
                 if status == "ok":

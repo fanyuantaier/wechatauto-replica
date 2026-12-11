@@ -1533,7 +1533,11 @@ def t_voice() -> None:
         def get_voice_rows(self, user, limit=500, local_id=None):
             out = [dict(r) for r in ROWS
                    if local_id is None or r['local_id'] == local_id]
-            return out[:limit]
+            return out
+        def get_self_info(self):
+            return {"username": "wxid_fake_self"}
+        def sender_username(self, shard, sid):
+            return "wxid_fake_self" if sid == 2 else "wxid_other"
 
     md = MediaDownloader.__new__(MediaDownloader)
     md.db = FakeDB()
@@ -4015,7 +4019,173 @@ def t_remark() -> None:
           "import uiautomation" not in src)
 
 
+def t_issue67() -> None:
+    """#67 源码排查汇总的 10 条回归：拒绝吞异常/递归/错参数/硬编码回潮。"""
+    import io as _io
+    import builtins as _bi
+    import wechatauto.db as _db
+    from wechatauto.db import Listener
+    from wechatauto.wx import WeChat
+    from wechatauto.auto_download import AutoFileDownloader
+    from wechatauto.labels import LabelOps
+    from wechatauto import labels as _labels
+
+    src = lambda name: _io.open(
+        os.path.join(ROOT, "wechatauto", name), encoding="utf-8").read()
+
+    # 1 discover 新会话首条不漏：水位用全局基线，不是该会话自己的最新 seq
+    class FakeDB:
+        workdir = ""
+        def __init__(self):
+            self.sessions = [{"username": "a"}]
+        def get_sessions(self, limit=500):
+            return list(self.sessions)
+        def get_messages(self, user, limit=20, offset=0):
+            return [{"sort_seq": 10 if user == "a" else 100}]
+        def get_new_messages(self, user, since_seq=0, limit=None):
+            self.last_since = since_seq
+            return []
+    d = FakeDB()
+    lis = Listener(d, watermark_file="")
+    lis.add_all(lambda row, l: None)
+    d.sessions.append({"username": "new"})
+    lis._poll_once()
+    check("#67-1 discover 新会话水位取全局基线（10）不是自己最新（100）",
+          lis.watermark.get("new") == 10 and d.last_since == 10,
+          "%s since=%s" % (lis.watermark, d.last_since))
+
+    # 2 回调异常不再被吞：让 db 层能看见异常并推进重试
+    class DB2:
+        def get_self_info(self):
+            return {"username": "me"}
+    w2 = WeChat.__new__(WeChat)
+    w2._db = DB2()
+    seen = []
+    def _boom(msg, chat):
+        seen.append(1)
+        raise ValueError("user boom")
+    wrap = w2._make_listen_cb(type("C", (), {"who": "x"})(), _boom)
+    try:
+        wrap({"local_id": 1}, None)
+        swallowed = False
+    except ValueError:
+        swallowed = True
+    check("#67-2 监听回调异常向上抛（db 层才能重试）", swallowed and seen == [1])
+
+    # 3 未 ChatWith 明确报错，不再自递归
+    w3 = WeChat.__new__(WeChat)
+    w3._db = DB2()
+    w3._current_chat = None
+    try:
+        w3.GetLastMessage()
+        recursion = False
+    except RuntimeError:
+        recursion = False
+    except RecursionError:
+        recursion = True
+    check("#67-3 未打开会话读消息抛 RuntimeError 而非 RecursionError", not recursion)
+
+    # 4 自动下载的中文类型 / 复合类型码
+    auto = AutoFileDownloader.__new__(AutoFileDownloader)
+    auto.types = {49, 3}
+    hits = []
+    auto._process = lambda *a: hits.append(a)
+    auto._on_msg({"type": "图片", "username": "u", "local_id": 1}, None)
+    auto._on_msg({"local_type": (6 << 32) | 49, "username": "u", "local_id": 2}, None)
+    check("#67-4 中文类型名与复合 local_type 都能命中下载",
+          [h[2] for h in hits] == [3, 49], str(hits))
+
+    # 5 capture 关键字 kind 对齐 export
+    msrc = src("moment_observer.py")
+    check("#67-5 capture 传 kind 而不是 default_kind 给 export_new",
+          "kind=default_kind" in msrc and "default_kind=default_kind" not in msrc)
+
+    # 6 detect_image_key 不再调用不存在的 _dbg_last_dat
+    check("#67-6 media 无 _dbg_last_dat 未定义调用",
+          "_dbg_last_dat" not in src("media.py"))
+
+    # 7 标签校验失败 ok=False
+    class P:
+        def __init__(s, o, a, v):
+            s.o, s.a, s.old, s.v = o, a, getattr(o, a, None), v
+        def __enter__(s):
+            setattr(s.o, s.a, s.v)
+            return s
+        def __exit__(s, *a):
+            if s.old is None:
+                delattr(s.o, s.a)
+            else:
+                setattr(s.o, s.a, s.old)
+    m = LabelOps.__new__(LabelOps)
+    cell = object()
+    with P(m, "find_label", lambda *a, **k: {"count": 3, "cell": cell}):
+        with P(m, "open_manager", lambda *a, **k: {"ok": True, "hwnd": 1, "win": 1}):
+            with P(m, "_result", _labels._result):
+                m._wait_window = lambda *a, **k: (1, object())
+                m._root = lambda *a, **k: (1, object())
+                m._find = lambda *a, **k: object()
+                m._click = lambda *a, **k: {"ok": True}
+                m._open_menu = lambda *a, **k: (cell, 1)
+                m._pick_one = lambda *a, **k: True
+                m._selected_count = lambda *a, **k: 1
+                r = m.add_members("x", ["a"])
+    check("#67-7 人数未增长时 ok=False", r.get("ok") is False and r.get("verified") is False)
+
+    # 8 WAL 未提交尾帧不合并
+    import struct as _st, tempfile as _tf
+    from wechatauto.db import PAGE_SZ
+    salt = b"\x01" * 8
+    wpath = _tf.mktemp(suffix="-wal")
+    def _frame(pg, commit):
+        return (_st.pack(">IIIIII", pg, commit,
+                         int.from_bytes(salt[:4], "big"),
+                         int.from_bytes(salt[4:], "big"), 0, 0)
+                + b"\x05" + b"\x00" * (PAGE_SZ - 1))
+    with open(wpath, "wb") as f:
+        f.write(b"WAL" + b"\x00" * 13 + salt + b"\x00" * 8)
+        f.write(_frame(2, 2))
+        f.write(_frame(3, 0))       # 未提交尾帧
+    dstp = _tf.mktemp(suffix=".db")
+    open(dstp, "wb").write(b"\x00" * (4 * PAGE_SZ))
+    orig_dec = _db._decrypt_page
+    _db._decrypt_page = lambda k, p, pno: b"\x05" + b"\x00" * (PAGE_SZ - 1)
+    try:
+        _db.WeChatDB.__new__(_db.WeChatDB)._merge_wal(
+            dstp, wpath, b"\x00" * 32, 0)
+    finally:
+        _db._decrypt_page = orig_dec
+    merged = open(dstp, "rb").read()
+    check("#67-8 WAL 只合并到最后提交帧，未提交尾帧不落盘",
+          merged[PAGE_SZ:2 * PAGE_SZ][:1] == b"\x05"
+          and merged[2 * PAGE_SZ:3 * PAGE_SZ][:1] == b"\x00")
+
+    # 9 zstd 缺失哨兵一致（两次都 None）
+    _db._ZSTD_MODULE = None
+    real_import = _bi.__import__
+    def _no_zstd(name, *a, **k):
+        if name in ("zstandard", "zstd"):
+            raise ImportError("missing")
+        return real_import(name, *a, **k)
+    _bi.__import__ = _no_zstd
+    try:
+        got = (_db._get_zstd_module(), _db._get_zstd_module())
+    finally:
+        _bi.__import__ = real_import
+        _db._ZSTD_MODULE = None
+    check("#67-9 zstd 缺失时两次都返回 None（不冒出 False）", got == (None, None), str(got))
+
+    # 10 报告点名的三处发送者判定改为按分片 Name2Id 解析
+    gsrc = src("guia.py")
+    i = gsrc.index("def _verify_attachment_sent")
+    attach_seg = gsrc[i:gsrc.index("\n    def ", i)]
+    check("#67-10 附件校验按分片解析发送者，media 两处不再写死 ==2",
+          "sender_username" in attach_seg
+          and "sender_id') != 2" not in attach_seg
+          and "real_sender_id\") == 2" not in src("media.py"))
+
+
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
+         "issue67": t_issue67,
          "gate": t_gate, "click": t_click, "listen": t_listen, "moment": t_moment,
          "sender": t_sender, "voice": t_voice, "tree": t_tree, "image": t_image,
          "keys": t_keys, "sessions": t_sessions, "messages": t_messages,
@@ -4023,7 +4193,7 @@ TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
 
 
 def main() -> int:
-    want = sys.argv[1:] or ["layout", "verify", "rhythm", "gate", "click", "listen",
+    want = sys.argv[1:] or ["layout", "verify", "rhythm", "issue67", "gate", "click", "listen",
                             "moment", "sender", "voice", "tree", "image",
                             "keys", "sessions", "messages", "cli", "remark"]
     for name in want:
