@@ -2086,15 +2086,19 @@ class MediaDownloader:
             ds = r.get("download_status")
             size = idx.get(svr, 0)
             reason = self._voice_reason(svr, size, ds, known)
-            sender = r.get("sender_username") or r.get("self_sent")
-            if sender is None and getattr(self.db, 'sender_username', None):
-                sender = self.db.sender_username(
-                    r.get("shard", ''), r.get("real_sender_id"))
+            if isinstance(r.get("self_sent"), bool):
+                is_self = r["self_sent"]       # 调用方已给出判据，别再拿 username 比
+            else:
+                sender = r.get("sender_username")
+                if sender is None and getattr(self.db, 'sender_username', None):
+                    sender = self.db.sender_username(
+                        r.get("shard", ''), r.get("real_sender_id"))
+                is_self = sender == own
             out.append({
                 "local_id": r.get("local_id"),
                 "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": bool(sender) and sender == own,
+                "self_sent": bool(is_self),
                 "download_status": ds,
                 "available": reason == "ok",
                 "bytes": size,
@@ -2122,13 +2126,17 @@ class MediaDownloader:
         size = idx.get(svr, 0)
         ds = r.get("download_status")
         reason = self._voice_reason(svr, size, ds, known)
-        sender = r.get("sender_username") or r.get("self_sent")
-        if sender is None and getattr(self.db, 'sender_username', None):
-            sender = self.db.sender_username(
-                r.get("shard", ''), r.get("real_sender_id"))
+        if isinstance(r.get("self_sent"), bool):
+            is_self = r["self_sent"]
+        else:
+            sender = r.get("sender_username")
+            if sender is None and getattr(self.db, 'sender_username', None):
+                sender = self.db.sender_username(
+                    r.get("shard", ''), r.get("real_sender_id"))
+            is_self = sender == own
         return {"local_id": r.get("local_id"), "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": bool(sender) and sender == own,
+                "self_sent": bool(is_self),
                 "download_status": ds, "available": reason == "ok",
                 "bytes": size, "reason": reason}
 

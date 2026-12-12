@@ -3425,7 +3425,9 @@ class Listener:
             self.add_listener(user, cb)
             return
         self._callbacks.setdefault(user, []).append(cb)
-        self._watermark[user] = baseline
+        # 已有更高水位（单独监听推进过或持久化加载）时不能回退到全局基线，
+        # 否则那条会话的历史消息会被重放一遍。
+        self._watermark[user] = max(self._watermark.get(user, 0), baseline)
 
     @property
     def watermark(self) -> Dict[str, int]:

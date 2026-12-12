@@ -4183,6 +4183,31 @@ def t_issue67() -> None:
           and "sender_id') != 2" not in attach_seg
           and "real_sender_id\") == 2" not in src("media.py"))
 
+    # 报告人 12-12 追加的两个边角
+    lis2 = Listener(d, watermark_file="")
+    lis2._watermark["new"] = 999
+    lis2._callbacks.setdefault("new", []).append(lambda row, l: None)
+    lis2._all_callback = lambda row, l: None
+    lis2._discover_baseline = 100
+    lis2._add_global("new")
+    check("#67-11 新会话已有更高水位时不被全局基线回退",
+          lis2.watermark.get("new") == 999, str(lis2.watermark.get("new")))
+
+    from wechatauto import media as _media
+    m2 = _media.MediaDownloader.__new__(_media.MediaDownloader)
+    m2.db = type("D", (), {
+        "get_voice_rows": lambda self, user, limit=500, local_id=None: [
+            {"local_id": 1, "server_id": "s", "create_time": 0,
+             "real_sender_id": 2, "download_status": 1,
+             "self_sent": True}],
+        "get_self_info": lambda self: {"username": "wxid_self"},
+        "sender_username": lambda self, shard, sid: "wxid_other",
+    })()
+    m2._voice_index = lambda user: (1, {"s": 1})
+    check("#67-12 行内布尔 self_sent 直通（不被当成 username 比较）",
+          m2.voice_status("u", 1)["self_sent"] is True
+          and m2.list_voice_status("u")[0]["self_sent"] is True)
+
 
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
          "issue67": t_issue67,
