@@ -66,9 +66,19 @@ FORWARD_TYPE = (19 << 32) | 49
 
 
 def _jpeg_like(pt: bytes) -> bool:
+    # JPEG: SOI 之后必须是合法段标记。只查前 3 字节会让原始字节滑窗
+    # 命中大量假阳性（ff d8 ff + 随机字节）。真 key 解出的是 JFIF/Exif。
+    if pt[:3] == b"\xff\xd8\xff":
+        if pt[3] == 0xE0 and pt[5:10] == b"JFIF\x00":
+            return True
+        if pt[3] == 0xE1 and pt[5:10] == b"Exif\x00\x00":
+            return True
+        # 其余合法段标记，配合后续 00 长度高字节再收一层
+        if pt[3] in (0xE0, 0xE1, 0xE2, 0xDB, 0xC0, 0xC2, 0xDA, 0xEE) and pt[4] == 0:
+            return True
+        return False
     return (
-        (pt[:3] == b"\xff\xd8\xff")
-        or pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF")
+        pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF")
         or pt[:4] == b"wxgf"  # 微信动画表情容器
     )
 
@@ -362,6 +372,12 @@ class MediaDownloader:
             for m in U16_RE.finditer(buf):
                 yield bytes(b for i, b in enumerate(m.group()) if i % 2 == 0)[:16]
 
+        def _raw_candidates(buf: bytes):
+            # 4.2.1.52: key 常驻内存但是原始 16 字节, 不是 ASCII/UTF-16 文本,
+            # 上面的文本正则整段漏掉。逐字节滑窗由 AES 探针定真伪, 命中率 1/2^128。
+            for i in range(len(buf) - 15):
+                yield buf[i:i + 16]
+
         def _scan_once() -> Optional[str]:
             # 保持微信进程原顺序扫描(主进程靠前, 命中率高)
             for pid in pids:
@@ -390,6 +406,13 @@ class MediaDownloader:
                                         return None
                                     if _try_key(key):
                                         return key.decode("ascii", "replace")
+                                for key in _raw_candidates(buf):
+                                    if time.monotonic() >= deadline:
+                                        return None
+                                    if _try_key(key):
+                                        # 16 字节原样返回（latin-1 可逆），不是 hex：
+                                        # _validate_key/decrypt_image 都按 16 字节编码密钥。
+                                        return key.decode("latin-1")
                         addr = (mbi.BaseAddress or 0) + mbi.RegionSize
                 finally:
                     k32.CloseHandle(h)

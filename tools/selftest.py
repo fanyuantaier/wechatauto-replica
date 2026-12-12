@@ -4209,7 +4209,31 @@ def t_issue67() -> None:
           and m2.list_voice_status("u")[0]["self_sent"] is True)
 
 
+def t_image_key_raw() -> None:
+    """#68：4.2.1.52 key 以原始 16 字节常驻；JPEG 判据必须拒绝随机 ff d8 ff。"""
+    from wechatauto.media import _jpeg_like, MediaDownloader
+
+    check("真 key 解出的 JFIF 头通过",
+          _jpeg_like(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01"))
+    check("Exif 头也通过",
+          _jpeg_like(b"\xff\xd8\xff\xe1\x00\x20Exif\x00\x00II"))
+    check("随机 ff d8 ff + 非法段标记被拒（raw 滑窗假阳性）",
+          not _jpeg_like(b"\xff\xd8\xff\x95\xf3\x38\xce\x8e\x31\xbc"))
+    check("非 JPEG 容器魔数照常通过",
+          _jpeg_like(b"\x89PNG\r\n\x1a\n") and _jpeg_like(b"wxgf"))
+
+    msrc = open(os.path.join(ROOT, "wechatauto", "media.py"),
+                encoding="utf-8").read()
+    check("扫描器含原始字节滑窗回退",
+          "_raw_candidates" in msrc and "4.2.1.52" in msrc)
+    # 16 字节 raw key 必须原样（latin-1 可逆）返回，不能变成 32 字符 hex
+    raw = bytes.fromhex("726ed56a8a7b3ee16b5d442bc9404988")
+    check("raw key 的 latin-1 往返可逆",
+          raw.decode("latin-1").encode("latin-1") == raw)
+
+
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
+         "image_key_raw": t_image_key_raw,
          "issue67": t_issue67,
          "gate": t_gate, "click": t_click, "listen": t_listen, "moment": t_moment,
          "sender": t_sender, "voice": t_voice, "tree": t_tree, "image": t_image,
@@ -4218,7 +4242,7 @@ TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
 
 
 def main() -> int:
-    want = sys.argv[1:] or ["layout", "verify", "rhythm", "issue67", "gate", "click", "listen",
+    want = sys.argv[1:] or ["layout", "verify", "rhythm", "issue67", "image_key_raw", "gate", "click", "listen",
                             "moment", "sender", "voice", "tree", "image",
                             "keys", "sessions", "messages", "cli", "remark"]
     for name in want:
