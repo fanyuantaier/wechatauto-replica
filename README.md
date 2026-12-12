@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.4 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
+> **Current version:** 1.3.0.5 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.5 (2026-12-12)
+
+- **Fix: automatic image-key discovery on WeChat 4.2.1.52 without opening any image (issue #68).** The key is no longer resident as 32-hex text but as raw 16 bytes; the previous scanner only recognised ASCII/UTF-16 text, so the key was visible only during the short preview window. A raw 16-byte sliding-window fallback now verifies each candidate with an AES probe.
+- **Tighter JPEG validation**: after `ff d8 ff` a legal segment marker is required (JFIF / Exif / valid marker + zero length high byte), avoiding random `ff d8 ff` false positives from raw-byte scanning; raw keys are persisted via `latin-1` so all 16 bytes round-trip.
+- Verification: live WeChat 4.2.1.52 with persisted key cleared, `detect_image_key(refresh=True)` found the key automatically in 34.7 s without opening any image and decrypted images successfully; `tests/` 118/118; offline selftest 571/571 (6 new key checks). The fast deterministic cfg derivation remains broken on this version but is no longer required.
 
 ### v1.3.0.4 (2026-12-12)
 

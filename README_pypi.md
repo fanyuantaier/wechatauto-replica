@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.4
+> 当前版本：1.3.0.5
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,12 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.5（2026-12-12）
+
+- **修复：微信 4.2.1.52 不打开图片也能自动获取图片密钥（issue #68）。** 该版本密钥不再以 32 位十六进制文本常驻，而是原始 16 字节；原有扫描仅识别 ASCII/UTF-16 文本，导致必须点开大图才短暂出现可识别文本。现在文本模式失败后增加原始 16 字节滑窗，用 AES 探针逐字节验证，真正密钥可自动找到。
+- **收紧 JPEG 判据**：`ff d8 ff` 之后必须是合法段标记（JFIF / Exif / 合法 marker + 长度高字节），避免原始字节滑窗产生随机 `ff d8 ff` 假阳性；原始密钥按 `latin-1` 原样保存，保证 16 字节可逆。
+- 验证：微信 4.2.1.52 真机清除持久化密钥后全程不点图，`detect_image_key(refresh=True)` 34.7 秒自动拿到密钥并成功解密图片；`tests/` 118/118；离线 selftest 571/571（新增 6 条密钥回归）。cfg 确定性派生链在该版本仍失效（约 0.7 秒快路不可用），但不再依赖。
 
 ### v1.3.0.4（2026-12-12）
 
@@ -1137,7 +1143,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.4 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11)
+> **Current version:** 1.3.0.5 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1340,6 +1346,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.5 (2026-12-12)
+
+- **Fix: automatic image-key discovery on WeChat 4.2.1.52 without opening any image (issue #68).** The key is no longer resident as 32-hex text but as raw 16 bytes; the previous scanner only recognised ASCII/UTF-16 text, so the key was visible only during the short preview window. A raw 16-byte sliding-window fallback now verifies each candidate with an AES probe.
+- **Tighter JPEG validation**: after `ff d8 ff` a legal segment marker is required (JFIF / Exif / valid marker + zero length high byte), avoiding random `ff d8 ff` false positives from raw-byte scanning; raw keys are persisted via `latin-1` so all 16 bytes round-trip.
+- Verification: live WeChat 4.2.1.52 with persisted key cleared, `detect_image_key(refresh=True)` found the key automatically in 34.7 s without opening any image and decrypted images successfully; `tests/` 118/118; offline selftest 571/571 (6 new key checks). The fast deterministic cfg derivation remains broken on this version but is no longer required.
 
 ### v1.3.0.4 (2026-12-12)
 
