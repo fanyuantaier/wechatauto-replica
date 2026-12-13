@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.7 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.8 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.8 (2026-12-13)
+
+- **Harden WeChat 4.2.1.52 image-key discovery (issue #68 follow-up).** The 1.3.0.7 wxid structural scan assumes a cfg layout that some machines do not have, so it still failed there. Add a second path: derive the XOR key from thumbnail tails (= cfgDword & 0xFF), keep only in-memory uint32 candidates matching that low byte, then confirm uniquely by deriving the key and decrypting real image ciphertext. Either path succeeding is enough; no reliance on a fragile object layout.
+- **New read-only diagnostic `python -m wechatauto.diagnose_image_key`**: prints status for probe / thumbnails / XOR / structural scan / xor fallback (never key bytes) so failures can be reported precisely.
+- Live 4.2.1.52 with cache cleared and no image opened: full chain found the key in ~43 s; the xor fallback alone hit in 9.5 s.
 
 ### v1.3.0.7 (2026-12-13)
 
