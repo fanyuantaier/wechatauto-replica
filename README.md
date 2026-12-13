@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.8 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.9 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,14 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.9 (2026-12-13)
+
+- **Merge community PRs #70 / #72 / #74 (thanks @dhz1145).** Three defects reproduced and fixed on live WeChat:
+  - **#70 empty-label false failure**: WeChat 4.2.0.53 renders no member list for an empty label; `LabelMembers` mistook the "no members yet" empty state for `no-list`. Now returns `count=0, complete=true` only on an explicit empty state. (Fixes #69)
+  - **#72 wrong-account label writes with two clients**: the label manager window was found by global title, so it could target the other account's already-open window and report success while writing elsewhere. Now only the bound process is scanned; a stale binding fails instead of falling back. (Fixes #71)
+  - **#74 private-chat poke landing**: full-width messages made the old coordinate fall inside the bubble body (opening copy/translate). Now the avatar is located by DPI, window ownership is checked before the right click, and only a visible native "拍一拍" item in the bound window is clicked. (Fixes #73)
+- Verification: `tests/` 126/126; offline selftest 588/588.
 
 ### v1.3.0.8 (2026-12-13)
 

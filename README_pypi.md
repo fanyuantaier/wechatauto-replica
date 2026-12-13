@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.8
+> 当前版本：1.3.0.9
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,14 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.9（2026-12-13）
+
+- **合并社区 PR #70 / #72 / #74（致谢 @dhz1145）。** 三项真机复现并修复的缺陷：
+  - **#70 空标签误报**：微信 4.2.0.53 的空标签页不生成成员列表，`LabelMembers` 之前把「当前标签暂无成员」空态误判为 `no-list`；现在仅在明确空态下返回 `count=0, complete=true`。（修复 #69）
+  - **#72 双开写错账号**：两个账号同时登录时，标签管理窗口此前按全局标题查找，可能用到另一账号已打开的窗口，导致 `CreateLabel` 把标签写到别的账号还报成功；现在只在当前绑定进程内查找管理窗口与弹窗，绑定失效时直接失败。（修复 #71）
+  - **#74 私聊拍一拍落点错误**：长消息铺满会话宽度时，旧坐标会落在气泡正文弹出复制/翻译菜单；现在按 DPI 计算对方头像位置、右键前核对窗口归属，并只在绑定窗口内认可见的原生「拍一拍」菜单项。（修复 #73）
+- 验证：`tests/` 126/126、离线 selftest 588/588。
 
 ### v1.3.0.8（2026-12-13）
 
@@ -1161,7 +1169,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.8 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.9 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1364,6 +1372,14 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.9 (2026-12-13)
+
+- **Merge community PRs #70 / #72 / #74 (thanks @dhz1145).** Three defects reproduced and fixed on live WeChat:
+  - **#70 empty-label false failure**: WeChat 4.2.0.53 renders no member list for an empty label; `LabelMembers` mistook the "no members yet" empty state for `no-list`. Now returns `count=0, complete=true` only on an explicit empty state. (Fixes #69)
+  - **#72 wrong-account label writes with two clients**: the label manager window was found by global title, so it could target the other account's already-open window and report success while writing elsewhere. Now only the bound process is scanned; a stale binding fails instead of falling back. (Fixes #71)
+  - **#74 private-chat poke landing**: full-width messages made the old coordinate fall inside the bubble body (opening copy/translate). Now the avatar is located by DPI, window ownership is checked before the right click, and only a visible native "拍一拍" item in the bound window is clicked. (Fixes #73)
+- Verification: `tests/` 126/126; offline selftest 588/588.
 
 ### v1.3.0.8 (2026-12-13)
 
