@@ -73,6 +73,7 @@ FOLDER_ROW_CLS = "mmui::ContactsManagerControlFolderCell"   # '朋友权限' / '
 GROUP_FOLDER = "标签"        # 折叠时整组标签行（含「新建标签」）都不在树里
 DETAIL_CELL_CLS = "mmui::ContactsManagerDetailCell"       # name='昵称  标签'
 DETAIL_LIST_CLS = "mmui::ContactsManagerDetailView"
+DETAIL_EMPTY_TEXT = "当前标签暂无成员"
 DETAIL_HEADER_CLS = "mmui::ContactsManagerHBoxlayoutClickArea"
 PICKER_ROW_CLS = "mmui::SPSelectionContactRow"            # CheckBoxControl
 # 在选择框里**搜过之后**，结果行换了个类名（实测 4.1.15.13：容器也从
@@ -1117,8 +1118,16 @@ class LabelOps:
         deadline = time.time() + self.appear_timeout
         while time.time() < deadline:
             _h, win = self._root(MGR_TITLE)
-            if win is not None and self._rows(win, DETAIL_CELL_CLS):
-                break
+            if win is not None:
+                if self._rows(win, DETAIL_CELL_CLS):
+                    break
+                # 4.2.0.53 的空标签只有空态文案，没有详情列表容器。
+                empty_text = self._find(win, (DETAIL_EMPTY_TEXT,), contains=False) \
+                    if row["count"] == 0 else None
+                if empty_text is not None and not getattr(empty_text, "IsOffscreen", False):
+                    return _result(True, "bottom", label=label, members=[], count=0,
+                                   scrolls=0, rewinds=0, gapped=False, complete=True,
+                                   detail="bottom")
             time.sleep(0.4)
         # 实测：这个窗口**留着上一次的滚动位置**，再点一次同一个标签行也不会回到
         # 顶部。不倒回去就从中间开始数，数到「下面没新行」还以为取全了（真机第一次

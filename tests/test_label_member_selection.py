@@ -232,6 +232,30 @@ class MemberTable(LabelOps):
         return {"ok": True, "reason": "ok", "point": at}
 
 
+class ReadEmptyLabelTests(unittest.TestCase):
+    def test_empty_state_requires_explicit_zero_and_visible_native_text(self):
+        for count, text, hidden, expected in (
+                (0, "当前标签暂无成员", False, True),
+                (0, "当前标签暂无成员", True, False),
+                (0, "加载中", False, False),
+                (1, "当前标签暂无成员", False, False)):
+            with self.subTest(count=count, text=text, hidden=hidden):
+                table = MemberTable(names=())
+                table.remaining = count
+                message = Node(text, kind="TextControl")
+                message.IsOffscreen = hidden
+                table.win.set_children([table.tag, message])
+                with (patch.object(table, "_sync_tree"),
+                      patch("wechatauto.labels.time.sleep"),
+                      patch("wechatauto.labels.time.time", side_effect=range(0, 100, 4))):
+                    result = table.label_members("临时标签", scroll=False)
+                self.assertEqual(result["ok"], expected, result)
+                self.assertEqual(result["members"], [])
+                self.assertEqual(result["reason"], "bottom" if expected else "no-list")
+                if expected:
+                    self.assertEqual((result["count"], result["complete"]), (0, True))
+
+
 class RemoveMemberTests(unittest.TestCase):
     def setUp(self):
         self.sleep_patch = patch("wechatauto.labels.time.sleep")
