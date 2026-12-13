@@ -87,6 +87,12 @@ def aligned_aes_block_size(aes_size: int) -> int:
     return aes_size + (16 - aes_size % 16) if aes_size % 16 else aes_size + 16
 
 
+def _aes_key_bytes(key: str) -> bytes:
+    """密钥字符串还原成 16 字节。raw key 用 latin-1 存，不能走 UTF-8。"""
+    data = key.encode("latin-1")
+    return data[:16] if len(data) >= 16 else data.ljust(16, b"\x00")
+
+
 # Sns 缓存容器会在图片结束标记之后再追加一段页脚（实测 24 字节）。只按
 # 「明文末尾 == FF D9」判定密钥，会让这类容器退回错误密钥并留下坏尾。
 _FOOTER_MAX = 32
@@ -211,7 +217,7 @@ class MediaDownloader:
             return False
         try:
             from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-            dec = Cipher(algorithms.AES(aes_key.encode()), modes.ECB()).decryptor()
+            dec = Cipher(algorithms.AES(_aes_key_bytes(aes_key)), modes.ECB()).decryptor()
             return _jpeg_like(dec.update(probe) + dec.finalize())
         except Exception:
             return False
@@ -364,7 +370,7 @@ class MediaDownloader:
             except Exception as exc:
                 wxlog.debug(f'图片密钥试解失败：{exc!r}')
                 return False
-            return out[:3] == b"\xff\xd8\xff" or _jpeg_like(out)
+            return _jpeg_like(out)
 
         def _candidates(buf: bytes):
             for m in ASCII32_RE.finditer(buf):
@@ -542,7 +548,7 @@ class MediaDownloader:
         off += aes_blk
         raw_data = data[off: len(data) - xor_size]
         xor_data = data[len(data) - xor_size:]
-        dec = Cipher(algorithms.AES(aes_key.encode()), modes.ECB()).decryptor()
+        dec = Cipher(algorithms.AES(_aes_key_bytes(aes_key)), modes.ECB()).decryptor()
         pt = dec.update(aes_data) + dec.finalize()
         pad = pt[-1] if pt else 0
         if 1 <= pad <= 16 and all(b == pad for b in pt[-pad:]):

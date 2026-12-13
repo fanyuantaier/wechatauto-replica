@@ -4211,7 +4211,7 @@ def t_issue67() -> None:
 
 def t_image_key_raw() -> None:
     """#68：4.2.1.52 key 以原始 16 字节常驻；JPEG 判据必须拒绝随机 ff d8 ff。"""
-    from wechatauto.media import _jpeg_like, MediaDownloader
+    from wechatauto.media import _jpeg_like, _aes_key_bytes, MediaDownloader
 
     check("真 key 解出的 JFIF 头通过",
           _jpeg_like(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01"))
@@ -4230,6 +4230,20 @@ def t_image_key_raw() -> None:
     raw = bytes.fromhex("726ed56a8a7b3ee16b5d442bc9404988")
     check("raw key 的 latin-1 往返可逆",
           raw.decode("latin-1").encode("latin-1") == raw)
+
+    # #68 follow-up：含高位字节的 raw key 若用 UTF-8 编码会膨胀成 26 字节，
+    # AES-128 直接抛 ValueError；必须走 latin-1 还原成 16 字节。
+    high = bytes.fromhex("d5a3f07b2c19e8d4136b7fa5c0e29d84")
+    check("含高位字节 raw key 还原成 16 字节（不走 UTF-8）",
+          _aes_key_bytes(high.decode("latin-1")) == high)
+    check("ASCII hex key 仍按 16 字节还原",
+          _aes_key_bytes("726ed56a8a7b3ee1") == b"726ed56a8a7b3ee1")
+
+    # 扫描探针只能用严格 _jpeg_like 判据：裸 ff d8 ff + 随机字节曾造成
+    # 假阳性被持久化，随后 _validate_key 严格复验失败 → refresh 永远 None。
+    check("_try_key 不再用宽松 ff d8 ff 判据",
+          'return out[:3] == b"\\xff\\xd8\\xff" or _jpeg_like(out)' not in msrc
+          and "return _jpeg_like(out)" in msrc)
 
 
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
