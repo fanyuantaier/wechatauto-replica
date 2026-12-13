@@ -3,7 +3,8 @@ import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wechatauto.labels import LabelOps
@@ -11,6 +12,36 @@ from wechatauto import labels as labels_module
 
 
 HEADER_CLASS = "mmui::ContactsManagerHBoxlayoutClickArea"
+
+
+class LabelWindowOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        titles = {11: labels_module.MGR_TITLE, 12: labels_module.PICKER_TITLE,
+                  20: "微信", 21: labels_module.MGR_TITLE, 22: labels_module.PICKER_TITLE}
+        self.gui = Mock()
+        self.gui.EnumWindows.side_effect = lambda collect, arg: [collect(h, arg) for h in titles]
+        self.gui.IsWindowVisible.return_value = True
+        self.gui.GetWindowText.side_effect = titles.__getitem__
+        self.gui.GetClassName.return_value = labels_module.QT_SHELL_CLS
+        self.gui.GetWindowRect.return_value = (0, 0, 120, 100)
+        self.uia = SimpleNamespace(hwnd=20, _bound_pid=2, _candidate_hwnds=lambda: [20],
+                                   _pid_from_hwnd=lambda h: 1 if h < 20 else 2)
+        self.ops = LabelOps(uia=self.uia)
+        gui_patch = patch.object(labels_module, "win32gui", self.gui)
+        gui_patch.start()
+        self.addCleanup(gui_patch.stop)
+
+    def test_same_title_manager_and_picker_belong_to_bound_account(self):
+        self.assertEqual(self.ops._top(labels_module.MGR_TITLE), 21)
+        self.assertEqual(self.ops._top(labels_module.PICKER_TITLE), 22)
+        with patch.object(self.ops, "_control", side_effect=lambda h: h):
+            self.assertEqual(self.ops._popup_windows(), [(22, 22)])
+
+    def test_stale_binding_never_scans_other_accounts(self):
+        self.uia._candidate_hwnds = lambda: []
+        self.assertEqual(self.ops._top(labels_module.MGR_TITLE), 0)
+        self.assertEqual(self.ops._popup_windows(), [])
+        self.gui.EnumWindows.assert_not_called()
 
 
 @dataclass
