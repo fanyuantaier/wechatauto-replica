@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.6
+> 当前版本：1.3.0.7
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,12 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.7（2026-12-13）
+
+- **修复：微信 4.2.1.52 不打开图片也能自动获取图片密钥（issue #68 真正修复）。** 该版本的 cfg 单例链与地标链都已失效，导致 `cfg_dword` 始终为空、图片密钥拿不到。新方案利用 cfg 对象布局——`cfgDword` 紧邻 `wxId` 字符串——在内存里按结构定位少量候选，再用「派生密钥能否解密真实图片密文」唯一确认。真机清空缓存后全程不点图，约 60 秒自动拿到密钥，解密图片头 193/200 通过。
+- **全程只读**：结构扫描只用 ReadProcessMemory，不注入、不写、不附加调试器。
+- 同时保留上一版修复：扫描探针只用严格 JPEG/PNG 判据（拒绝假阳性）、原始 16 字节密钥用 latin-1 还原（不再被 UTF-8 膨胀破坏）。
 
 ### v1.3.0.6（2026-12-13）
 
@@ -1149,7 +1155,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.6 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.7 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1352,6 +1358,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.7 (2026-12-13)
+
+- **Fix: automatic image-key discovery on WeChat 4.2.1.52 without opening any image (issue #68, now resolved).** Both the cfg singleton chain and the landmark chain are broken on this version, leaving `cfg_dword` empty so the image key could never be derived. The new path uses the cfg object layout — `cfgDword` sits next to the `wxId` string — to locate a small set of candidates in memory, then confirms the unique one by deriving the image key and decrypting real image ciphertext. On a live 4.2.1.52 client with the cache cleared, it found the key in about 60 s without opening any image; 193/200 image headers decrypted.
+- **Read-only throughout**: the structural scan only uses ReadProcessMemory — no injection, no writes, no debugger.
+- Keeps the previous fixes: the scan probe uses only the strict JPEG/PNG check (no false positives), and raw 16-byte keys are restored via latin-1 (no UTF-8 expansion).
 
 ### v1.3.0.6 (2026-12-13)
 

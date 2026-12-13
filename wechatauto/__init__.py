@@ -53,7 +53,7 @@ from .msgs import (
     parse_msg,
 )
 
-__version__ = "1.3.0.6"
+__version__ = "1.3.0.7"
 
 __all__ = [
     "WeChat",
