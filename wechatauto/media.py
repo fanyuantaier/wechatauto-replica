@@ -215,6 +215,14 @@ class MediaDownloader:
             found = _dbmod.scan_cfg_dword_by_wxid(pid, wxid, validate)
             if found:
                 return found
+        # 结构布局不成立时的兜底：缩略图统计出 XOR 密钥(=cfgDword&0xFF)，
+        # 用它在全内存 uint32 里筛候选再派生验证（不依赖脆弱的对象布局）。
+        xor_key = self._get_xor_key(self._collect_templates())
+        if xor_key is not None:
+            for pid in pids:
+                found = _dbmod.scan_cfg_dword_by_xor(pid, xor_key, validate)
+                if found:
+                    return found
         return None
 
     # ------------------------------------------------------------------

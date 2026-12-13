@@ -4251,11 +4251,15 @@ def t_image_key_raw() -> None:
                 encoding="utf-8").read()
     check("db.py 提供 wxid 结构扫描 cfgDword",
           "def scan_cfg_dword_by_wxid(" in dsrc)
+    check("db.py 提供 xor 兜底扫描 cfgDword",
+          "def scan_cfg_dword_by_xor(" in dsrc)
     check("extract_image_key_seed 接入 4.2.1.52 回退",
           "scan_cfg_dword_by_wxid(pid, wxid, validate)" in dsrc
           and "4.2.1.52" in dsrc)
     check("MediaDownloader 提供 _scan_cfg_dword",
           "def _scan_cfg_dword(" in msrc)
+    check("结构失败后回退到 xor 兜底",
+          "scan_cfg_dword_by_xor(pid, xor_key, validate)" in msrc)
     # FakeDB（无微信进程）时新回退必须安全返回 None，而不是抛 AttributeError
     import types
     from wechatauto.media import MediaDownloader

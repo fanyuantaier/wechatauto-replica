@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ctypes
+import array
 import glob
 import hashlib
 import hmac as hmac_mod
@@ -620,6 +621,59 @@ def scan_cfg_dword_by_wxid(pid: int, wxid: str,
             return None
         if validate is None:
             return None
+        for d in cands:
+            try:
+                if validate(d):
+                    return d
+            except Exception:
+                continue
+        return None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def scan_cfg_dword_by_xor(pid: int, xor_key: int,
+                          validate: Callable[[int], bool]) -> Optional[int]:
+    """全内存 uint32 兜底：cfgDword & 0xFF == 缩略图 XOR 密钥时派生验证。
+
+    不依赖 cfg 对象布局（比 wxid 结构扫描更鲁棒）。xor_key 来自缩略图末尾
+    FF D9 统计，能把候选缩到百万级，再用 ``validate``（派生 key 试解图片密文）
+    唯一确认。只读；无注入、无写、无调试器。
+    """
+    if not (0 <= xor_key <= 0xFF):
+        return None
+    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
+                                      ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        cands = set()
+        addr = 0
+        while True:
+            mbi = _MBI()
+            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
+                                       ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 0x2000000):
+                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
+                if buf:
+                    n = len(buf) // 4
+                    arr = array.array("I")
+                    arr.frombytes(buf[:n * 4])
+                    for v in arr:
+                        if v >= 1_000_000 and (v & 0xFF) == xor_key:
+                            cands.add(v)
+            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
         for d in cands:
             try:
                 if validate(d):
