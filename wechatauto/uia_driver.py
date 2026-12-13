@@ -1416,12 +1416,8 @@ class WeChatUIA:
             time.sleep(0.4)
         return False
 
-    def _find_friend_row(self):
-        """找一条对方（friend）消息行控件，供右键头像触发拍一拍。
-
-        消息行 rect 是全宽，方向需按行内内容重心判断（friend 内容靠左，
-        self 靠右）。返回 friend 消息行控件。
-        """
+    def _find_friend_avatar(self, dpi: int) -> Optional[Tuple[int, int]]:
+        """返回对方消息的可见头像位置；按消息行内内容的左右分布区分收发。"""
         lst = self._message_list()
         if lst is None:
             return None
@@ -1432,7 +1428,6 @@ class WeChatUIA:
             return None
         # 可视区（消息列表内部矩形），过滤掉滚出可视区的行
         lr = lst.BoundingRectangle
-        vis_top, vis_bottom = lr.top, lr.bottom
         # 优先文字行，其次其他内容行（动画表情/图片/引用等）
         rows = list(lst.GetChildren())
         for ch in sorted(rows, key=lambda c: c.ClassName != "mmui::ChatTextItemView"):
@@ -1443,12 +1438,14 @@ class WeChatUIA:
                 if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
                     continue
                 r = ch.BoundingRectangle
-                if r.bottom - r.top < 40:
+                # 头像靠近行顶，长消息的行高不会改变其位置。旧的横向
+                # 偏移 62–80px 在微信 4.2.0 上会点进正文。
+                ax, ay = r.left + round(38 * dpi / 96), r.top + round(24 * dpi / 96)
+                left, top = max(r.left, lr.left), max(r.top, lr.top)
+                right, bottom = min(r.right, lr.right), min(r.bottom, lr.bottom)
+                if not (left <= ax < right and top <= ay < bottom):
                     continue
-                # 行必须在可视区内（含部分露出），排除被遮挡/滚出的行
-                if r.top >= vis_bottom or r.bottom <= vis_top:
-                    continue
-                img = IG.grab(bbox=(r.left, r.top, r.right, r.bottom))
+                img = IG.grab(bbox=(left, top, right, bottom), all_screens=True)
                 arr = np.array(img.convert("RGB"))
                 bg = (arr.max(axis=2) > 235) & ((arr.max(axis=2) - arr.min(axis=2)) < 22)
                 colc = (~bg).sum(axis=0)
@@ -1456,59 +1453,48 @@ class WeChatUIA:
                 if total < 20:
                     continue
                 weighted = sum(x * colc[x] for x in range(len(colc))) / total
-                if weighted < arr.shape[1] * 0.5:
-                    return ch
+                if left + weighted < (r.left + r.right) / 2:
+                    return (ax, ay)
             except Exception:
                 continue
         return None
 
     def poke(self, who: Optional[str] = None) -> bool:
-        """对联系人发起「拍一拍」（右键头像 → 点击拍一拍菜单项）。
-
-        微信 4.x 的拍一拍只能通过右键聊天中对方头像触发，菜单为自绘
-        不暴露 UIA；因此用「右键头像 + 全屏 OCR 定位拍一拍文字」实现。
-        需要 winsdk OCR 可用。
-        """
+        """右键对方头像，只点击本窗口实际弹出的「拍一拍」菜单项。"""
         if not self.ensure_window():
             return False
-        if who and not self.current_chat() == who:
-            if not self.open_chat(who):
-                return False
-        row = self._find_friend_row()
-        if row is None:
+        if who and self.current_chat() != who and not self.open_chat(who):
             return False
-        try:
-            r = row.BoundingRectangle
-        except Exception:
+        if not self.current_chat() or self._win is None:
             return False
-        # 头像位于消息行最左侧约 40-50px 处
-        ax = int(r.left + rhythm.spread(62, 80))
-        ay = int(rhythm.spread(r.top + r.height() * 0.35,
-                               r.top + r.height() * 0.65))
+        hwnd = self._win.NativeWindowHandle
         try:
-            from wechatauto.guia import ScreenOCR
-            import PIL.ImageGrab as IG
+            dpi = ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd)) or 96
         except Exception:
+            dpi = 96
+        pos = self._find_friend_avatar(dpi)
+        if pos is None or self._poke_menu_item() is not None:
             return False
         rhythm.gate('poke')
-        for attempt in range(2):
-            self._set_cursor(ax, ay)
-            rhythm.nap(0.2)
-            self._right_click()
-            rhythm.nap(1.0)
-            img = IG.grab()
-            res = ScreenOCR.recognize(img)
-            for text, x, y, w, h in res:
-                t = (text or "").replace(" ", "")
-                if "拍一拍" in t or t == "拍一" or t.startswith("拍一"):
-                    # 点在该菜单项矩形内部的一个随机点
-                    cx, cy = rhythm.point((x, y, x + w, y + h))
-                    self._set_cursor(cx, cy)
-                    rhythm.nap(0.2)
-                    self._left_click()
-                    rhythm.nap(0.5)
-                    return True
-        return False
+        try:
+            if (not win32gui.IsWindowEnabled(hwnd) or win32gui.GetForegroundWindow() != hwnd
+                    or win32gui.GetAncestor(win32gui.WindowFromPoint(pos), win32con.GA_ROOT) != hwnd):
+                return False
+        except Exception:
+            return False
+        self._click_at(*pos, right=True)
+        rhythm.nap(0.5)
+        item = self._poke_menu_item()
+        return bool(item is not None and self._uia_click_menu_item(item))
+
+    def _poke_menu_item(self):
+        # 正文也可能包含「拍一拍」；只认绑定窗口内可见的原生菜单项。
+        return _find_by(self._win, lambda c: (c.Name or '').strip() == '拍一拍'
+                        and not c.IsOffscreen
+                        and (c.ClassName == 'mmui::XMenuView'
+                             or (c.ControlTypeName == 'MenuItemControl'
+                                 and _aid_hit(c.AutomationId, ('XMenuItem',)))),
+                        max_depth=12, deadline=time.monotonic() + 0.6)
 
     @staticmethod
     def _row_content_point(r) -> Tuple[int, int]:
