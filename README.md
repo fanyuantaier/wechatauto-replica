@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.5 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.6 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.6 (2026-12-13)
+
+- **Fix a false-positive image-key match (issue #68 follow-up).** The scan probe kept a lax `out[:3] == ff d8 ff` condition that random data could satisfy; the invalid key was then persisted but failed strict validation, showing up as "found but unusable / `detect_image_key(refresh=True)` returns None". The probe now uses the same strict JPEG/PNG check as validation, so invalid keys are not stored.
+- **Fix restoration of raw 16-byte keys.** Raw keys are restored via `latin-1` (UTF-8 would expand a high-byte 16-byte key to 26 bytes and break decryption); regression tests cover both the validation rule and key encoding.
+- Note: strict re-verification shows 4.2.1.52 no longer keeps the key resident in process memory the way older versions did, so a pure memory scan cannot reliably retrieve it. Issue #68 has been reopened for further investigation.
 
 ### v1.3.0.5 (2026-12-12)
 

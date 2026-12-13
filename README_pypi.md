@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.5
+> 当前版本：1.3.0.6
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,12 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.6（2026-12-13）
+
+- **修复图片密钥扫描的假阳性（issue #68 跟进）。** 扫描探针此前残留宽松条件 `out[:3] == ff d8 ff`，随机数据也可能命中；假密钥被持久化后，严格复验失败，表现为「扫到了却用不了 / `detect_image_key(refresh=True)` 返回 None」。现在探针与复验统一使用严格 JPEG/PNG 判据，避免误存无效密钥。
+- **修复原始 16 字节密钥的还原方式。** 原始密钥改用 `latin-1` 还原（此前用 UTF-8 会把含高位字节的 16 字节密钥膨胀成 26 字节，导致解密失败）；新增回归测试钉住这两处判据与编码。
+- 说明：严格复核显示 4.2.1.52 不再像旧版那样把密钥常驻进程内存，纯内存扫描无法稳定取得密钥；issue #68 已重开，将继续定位该版本的密钥存放方式。
 
 ### v1.3.0.5（2026-12-12）
 
@@ -1143,7 +1149,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.5 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.6 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1346,6 +1352,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.6 (2026-12-13)
+
+- **Fix a false-positive image-key match (issue #68 follow-up).** The scan probe kept a lax `out[:3] == ff d8 ff` condition that random data could satisfy; the invalid key was then persisted but failed strict validation, showing up as "found but unusable / `detect_image_key(refresh=True)` returns None". The probe now uses the same strict JPEG/PNG check as validation, so invalid keys are not stored.
+- **Fix restoration of raw 16-byte keys.** Raw keys are restored via `latin-1` (UTF-8 would expand a high-byte 16-byte key to 26 bytes and break decryption); regression tests cover both the validation rule and key encoding.
+- Note: strict re-verification shows 4.2.1.52 no longer keeps the key resident in process memory the way older versions did, so a pure memory scan cannot reliably retrieve it. Issue #68 has been reopened for further investigation.
 
 ### v1.3.0.5 (2026-12-12)
 
