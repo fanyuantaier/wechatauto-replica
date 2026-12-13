@@ -12,7 +12,7 @@
 三条实测出来的关键事实（不写下来一定会踩）：
 
 1. **通讯录管理是另一个顶层窗口**，不在主窗子树里。所以本模块所有查找都以
-   ``FindWindowW('Qt51514QWindowIcon', '通讯录管理')`` 拿到的窗口为根，
+   同一微信进程内标题为「通讯录管理」的窗口为根，
    而不是 :attr:`WeChatUIA._win`。右键菜单、「微信添加成员」选择框同理，
    都是各自独立的顶层小窗。
 2. **每次点击之前必须把目标窗口抬到最前，并校验落点归属**。实测：主窗盖住
@@ -54,6 +54,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from wechatauto import rhythm
 from wechatauto.logger import wxlog
+
+try:
+    import win32gui
+except ImportError:
+    win32gui = None
 
 # ---------------------------------------------------------------------------
 # 实测锚点（微信 4.1.15.13；类名/文案逐条来自 label_probe\\ 里的树快照）
@@ -201,10 +206,46 @@ class LabelOps:
         return self._db
 
     # ---------------------------------------------------------------- 窗口层
+    def _account_windows(self) -> Tuple[int, List[int]]:
+        """当前账号的可见顶层窗口；显式绑定失效时不改用别的账号。"""
+        if win32gui is None:
+            return 0, []
+        uia = self.uia
+        if uia.hwnd is not None:
+            candidates = uia._candidate_hwnds()
+            if not candidates:
+                return 0, []
+            anchor, pid = candidates[0], uia._bound_pid
+        else:
+            main = uia._win or uia._find_main()
+            anchor = int(getattr(main, "NativeWindowHandle", 0) or 0)
+            pid = uia._pid_from_hwnd(anchor) if anchor else None
+        if not pid:
+            return 0, []
+        windows = []
+
+        def collect(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and uia._pid_from_hwnd(hwnd) == pid:
+                windows.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        return anchor, windows
+
+    @staticmethod
+    def _titled_window(windows: Sequence[int], title: str) -> int:
+        for hwnd in windows:
+            try:
+                if (win32gui.GetWindowText(hwnd) == title
+                        and win32gui.GetClassName(hwnd) == QT_SHELL_CLS):
+                    return hwnd
+            except win32gui.error:
+                continue  # 枚举后窗口可能已关闭
+        return 0
+
     def _top(self, title: str) -> int:
-        if _USER32 is None:
-            return 0
-        return int(_USER32.FindWindowW(QT_SHELL_CLS, title) or 0)
+        _, windows = self._account_windows()
+        return self._titled_window(windows, title)
 
     def _control(self, hwnd: int):
         import uiautomation as auto
@@ -367,40 +408,18 @@ class LabelOps:
         ``Qt51514QWindowIcon`` / ``Qt51514QWindowToolSaveBits``，标题 'Weixin'）。
         把它们当主窗子树来找，是这一类「点了没反应」的共同根因。
         """
-        if _USER32 is None:
-            return []
-        main_h = int(getattr(self.uia._win, "NativeWindowHandle", 0) or 0) \
-            if self.uia._win is not None else 0
-        anchor = main_h or self._top(MGR_TITLE)
-        if not anchor:
-            return []
-        mp = wintypes.DWORD()
-        _USER32.GetWindowThreadProcessId(anchor, ctypes.byref(mp))
-        if not mp.value:
-            return []
-        keep = {anchor, self._top(MGR_TITLE)}
+        anchor, windows = self._account_windows()
+        keep = {anchor, self._titled_window(windows, MGR_TITLE)}
         out: List[Tuple[int, object]] = []
-        Proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-
-        def cb(h, l):
+        for h in windows:
+            if h in keep:
+                continue
             try:
-                h = int(h)
-                if h in keep or not _USER32.IsWindowVisible(h):
-                    return True
-                p = wintypes.DWORD()
-                _USER32.GetWindowThreadProcessId(h, ctypes.byref(p))
-                if p.value != mp.value:
-                    return True             # 不是微信的窗口，一律不算弹层
-                r = wintypes.RECT()
-                _USER32.GetWindowRect(h, ctypes.byref(r))
-                if r.right - r.left < 80 or r.bottom - r.top < 60:
-                    return True
-                out.append((h, self._control(h)))
+                left, top, right, bottom = win32gui.GetWindowRect(h)
+                if right - left >= 80 and bottom - top >= 60:
+                    out.append((h, self._control(h)))
             except Exception:
-                pass
-            return True
-
-        _USER32.EnumWindows(Proc(cb), 0)
+                continue
         return out
 
     def close_stray_picker(self) -> bool:
