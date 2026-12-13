@@ -4245,6 +4245,28 @@ def t_image_key_raw() -> None:
           'return out[:3] == b"\\xff\\xd8\\xff" or _jpeg_like(out)' not in msrc
           and "return _jpeg_like(out)" in msrc)
 
+    # #68 (4.2.1.52)：单例/地标链失效时，按 wxid 结构定位 cfgDword 再派生验证。
+    import wechatauto.db as dbmod
+    dsrc = open(os.path.join(ROOT, "wechatauto", "db.py"),
+                encoding="utf-8").read()
+    check("db.py 提供 wxid 结构扫描 cfgDword",
+          "def scan_cfg_dword_by_wxid(" in dsrc)
+    check("extract_image_key_seed 接入 4.2.1.52 回退",
+          "scan_cfg_dword_by_wxid(pid, wxid, validate)" in dsrc
+          and "4.2.1.52" in dsrc)
+    check("MediaDownloader 提供 _scan_cfg_dword",
+          "def _scan_cfg_dword(" in msrc)
+    # FakeDB（无微信进程）时新回退必须安全返回 None，而不是抛 AttributeError
+    import types
+    from wechatauto.media import MediaDownloader
+    fake = types.SimpleNamespace(wxid="wxid_x", account="a",
+                                 account_dir=".", workdir=".",
+                                 cfg_dword=None, image_digest=None)
+    md = MediaDownloader(fake)
+    probe = bytes.fromhex("68dae5687328a5095ecbc94d55d3a3f1")
+    check("无微信进程时 _scan_cfg_dword 安全返回 None",
+          md._scan_cfg_dword(probe) is None)
+
 
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
          "image_key_raw": t_image_key_raw,

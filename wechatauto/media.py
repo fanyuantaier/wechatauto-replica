@@ -179,10 +179,42 @@ class MediaDownloader:
             if self._validate_key(aes_key, probe):
                 return aes_key, (xor_key or 0)
         if not cfg_dword:
+            cfg_dword = self._scan_cfg_dword(probe)
+        if not cfg_dword:
             return None
         aes_key, xor_key = self.derive_image_keys(cfg_dword, self.db.wxid)
         if self._validate_key(aes_key, probe):
             return aes_key, xor_key
+        return None
+
+    def _scan_cfg_dword(self, probe: Optional[bytes] = None) -> Optional[int]:
+        """4.2.1.52 单例/地标链失效时，按 wxid 结构定位 cfgDword 并派生验证。
+
+        候选须能派生出解密 probe 的 key 才算命中；只读不写。
+        """
+        if probe is None:
+            probe = self._probe_ct()
+        if not probe:
+            return None
+        wxid = getattr(self.db, "wxid", None)
+        if not wxid:
+            return None
+        find_pids = getattr(self.db, "_find_weixin_pids", None)
+        if not callable(find_pids):
+            return None
+        pids = find_pids()
+        if not pids:
+            return None
+        from . import db as _dbmod
+
+        def validate(n: int) -> bool:
+            aes_key, _ = self.derive_image_keys(n, wxid)
+            return self._validate_key(aes_key, probe)
+
+        for pid in pids:
+            found = _dbmod.scan_cfg_dword_by_wxid(pid, wxid, validate)
+            if found:
+                return found
         return None
 
     # ------------------------------------------------------------------
