@@ -4271,6 +4271,60 @@ def t_image_key_raw() -> None:
     check("无微信进程时 _scan_cfg_dword 安全返回 None",
           md._scan_cfg_dword(probe) is None)
 
+    # kvcomm 离线派生：key_<code>_*.statistic 文件名 code 即 cfgDword，
+    # 纯文件、不需要微信进程；且无需扫描内存即可派生并验证。
+    import tempfile as _tf
+    from wechatauto.media import _kvcomm_codes, _clean_account_id
+    check("kvcomm 目录名还原：去掉 _xxxx 后缀",
+          _clean_account_id("wxid_abc123_236a") == "wxid_abc123"
+          and _clean_account_id("wxid_abc123") == "wxid_abc123")
+    tmp = _tf.mkdtemp()
+    kdir = os.path.join(tmp, "kvcomm")
+    os.makedirs(kdir)
+    for name in ("key_1367748144_4065599796_1_1797345887_23546_3600_input.statistic",
+                 "key_0_1_2_3_4.statistic",
+                 "other_file.txt", "key_notnum_x.statistic"):
+        open(os.path.join(kdir, name), "w").close()
+    fake2 = types.SimpleNamespace(wxid="wxid_test", account="wxid_test_abcd",
+                                  account_dir=tmp, workdir=tmp,
+                                  cfg_dword=None, image_digest=None,
+                                  _find_weixin_pids=lambda: [])
+    got = _kvcomm_codes(fake2)
+    check("kvcomm 只解析 key_<数字>_*.statistic 的 code",
+          set(got) == {1367748144, 0}, str(got))
+
+    # 缓存优先：有持久化 key 时，_resolve_aes_key / detect_image_key 都不应触发
+    # 内存扫描（_scan_aes_key / _scan_cfg_dword）。
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    import struct as _struct
+    from wechatauto.media import V2_MAGIC
+    wxid = "wxid_test"
+    cfg = 1367748144
+    key, xor = MediaDownloader.derive_image_keys(cfg, wxid)
+    plain = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40 + b"IEND\xaeB`\x82"
+    first, middle, tail = plain[:32], plain[32:-8], plain[-8:]
+    pad = 16 - len(first) % 16
+    enc = Cipher(algorithms.AES(key.encode()), modes.ECB()).encryptor()
+    ct = enc.update(first + bytes([pad]) * pad) + enc.finalize()
+    v2 = (V2_MAGIC + _struct.pack("<LL", len(first), len(tail)) + b"\x00"
+          + ct + middle + bytes(v ^ xor for v in tail))
+    img = os.path.join(tmp, "t.dat")
+    open(img, "wb").write(v2)
+    fake3 = types.SimpleNamespace(wxid=wxid, account="wxid_test_abcd",
+                                  account_dir=tmp, workdir=tmp,
+                                  cfg_dword=None, image_digest=None,
+                                  _find_weixin_pids=lambda: [])
+    m3 = MediaDownloader(fake3)
+    m3._persist_key(key, xor)
+    m3._key_probe = v2[15:31]
+    called = {"scan": 0, "cfg": 0}
+    orig_scan, orig_cfg = m3._scan_aes_key, m3._scan_cfg_dword
+    m3._scan_aes_key = lambda *a, **k: called.__setitem__("scan", called["scan"] + 1) or orig_scan(*a, **k)
+    m3._scan_cfg_dword = lambda *a, **k: called.__setitem__("cfg", called["cfg"] + 1) or orig_cfg(*a, **k)
+    out = m3.decrypt_image(img)
+    check("持久化 key 命中时不触发内存扫描/派生", out == plain and called["scan"] == 0 and called["cfg"] == 0,
+          str(called))
+
 
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
          "image_key_raw": t_image_key_raw,

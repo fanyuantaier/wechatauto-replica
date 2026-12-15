@@ -47,6 +47,12 @@ def main() -> int:
         print("=> 没有可用的 V2 图片密文样本，无法验证密钥（本机可能没有任何图片）")
         return 0
 
+    print("persisted_key:", "OK" if md._load_persisted_key(probe) else "NONE")
+
+    from wechatauto.media import _kvcomm_codes
+    codes = _kvcomm_codes(db)
+    print("kvcomm_codes:", len(codes), codes[:8])
+
     templates = md._collect_templates()
     print("thumb_templates:", len(templates))
     xor_key = md._get_xor_key(templates)
@@ -58,6 +64,18 @@ def main() -> int:
     def validate(n):
         aes, _ = md.derive_image_keys(n, db.wxid)
         return md._validate_key(aes, probe)
+
+    for code in codes:
+        try:
+            t = time.monotonic()
+            ok = validate(code)
+            print("kvcomm_code_%s:" % code, "OK" if ok else "NONE",
+                  "%.3fs" % (time.monotonic() - t))
+            if ok:
+                print("RESULT: OK(kvcomm) cfg_found=Y valid=Y")
+                return 0
+        except Exception as e:
+            print("kvcomm_code_%s: ERROR" % code, repr(e))
 
     for pid in pids:
         try:
