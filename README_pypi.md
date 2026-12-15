@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.9
+> 当前版本：1.3.0.10
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,14 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.10（2026-12-15）
+
+- **修复：图片密钥获取与下载提速（issue #68 跟进）。**
+  - **kvcomm 离线派生**：微信会在 `%APPDATA%/Tencent/xwechat/net*/kvcomm` 写入 `key_<code>_*.statistic` 统计文件，文件名第一段数字即图片密钥派生用的 cfgDword。新增纯文件读取路径（`MD5(str(code)+wxid)[:16]`，用真实 V2 图片密文校验），无需扫描微信进程内存，毫秒级命中。
+  - **本地缓存优先**：显式注入 → 本地缓存（`image_keys.json`）→ kvcomm/cfgDword 派生 → 内存扫描。此前每次 `download_media` 都会先触发全内存扫描，拿到密钥后仍重复扫描（实测首次 201 秒、第二次 94 秒）；现在缓存命中直接返回，并把 XOR 密钥一并持久化。真机实测：首次 1.15 秒、第二张 2.90 秒。
+  - **缓存 cfgDword**：同一下载器命中后缓存 cfgDword，避免同进程内每张图重复派生。
+- 仅做只读文件读取，不注入、不写微信进程。
 
 ### v1.3.0.9（2026-12-13）
 
@@ -1169,7 +1177,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.9 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.10 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1372,6 +1380,14 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.10 (2026-12-15)
+
+- **Faster image key discovery and downloads (issue #68 follow-up).**
+  - **kvcomm offline derivation**: WeChat writes `key_<code>_*.statistic` files under `%APPDATA%/Tencent/xwechat/net*/kvcomm`; the first numeric segment of the filename is the cfgDword used for the image key. A pure file-reading path (`MD5(str(code)+wxid)[:16]`, validated against a real V2 probe) finds the key in milliseconds without scanning WeChat process memory.
+  - **Cache-first resolution**: explicit key → local cache (`image_keys.json`) → kvcomm/cfgDword derivation → memory scan. Previously every `download_media` call triggered a full memory scan first, and kept re-scanning even after the key was found (measured 201 s first, 94 s second); cache hits now return immediately, and the XOR key is persisted with it. Live measurement: 1.15 s first, 2.90 s second.
+  - **Cache cfgDword**: once found, it is cached on the downloader so each image in the same process does not re-derive.
+- Read-only file access only; no injection and no writes to the WeChat process.
 
 ### v1.3.0.9 (2026-12-13)
 
