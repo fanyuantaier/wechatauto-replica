@@ -766,6 +766,15 @@ class WeChatUIA:
         except Exception:
             pass
 
+    def _double_click(self) -> None:
+        """两次按下目标间隔 100 ms，包含第一次按住鼠标的时间。"""
+        second_down = time.perf_counter() + 0.1
+        self._left_click()
+        remaining = second_down - time.perf_counter()
+        if remaining > 0:
+            time.sleep(remaining)
+        self._left_click()
+
     @staticmethod
     def _right_click() -> None:
         try:
@@ -832,13 +841,15 @@ class WeChatUIA:
         if saved:
             time.sleep(0.05)
 
-    def _click_at(self, x: int, y: int, right: bool = False) -> None:
+    def _click_at(self, x: int, y: int, right: bool = False, *, double: bool = False) -> None:
         self._set_cursor(x, y)
         rhythm.nap(0.12)
         saved = self._clear_transparent(x, y)
         try:
             if right:
                 self._right_click()
+            elif double:
+                self._double_click()
             else:
                 self._left_click()
         finally:
