@@ -767,8 +767,9 @@ class WeChatUIA:
             pass
 
     def _double_click(self) -> None:
-        """两次按下目标间隔 100 ms，包含第一次按住鼠标的时间。"""
-        second_down = time.perf_counter() + 0.1
+        """按当前节奏对 100 ms 基准间隔取一次倍率，包含首次按住的时间。"""
+        interval = 0.1 * rhythm.spread(*rhythm.profile().nap)
+        second_down = time.perf_counter() + interval
         self._left_click()
         remaining = second_down - time.perf_counter()
         if remaining > 0:

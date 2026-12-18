@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from wechatauto import rhythm
 from wechatauto.uia_driver import WeChatUIA
 from wechatauto.wx import WeChat
 
@@ -28,7 +29,16 @@ class ChatWindowTests(unittest.TestCase):
         self.menu = SimpleNamespace(ClassName='mmui::XMenuView', Name='独立窗口显示',
                                     BoundingRectangle=rect)
 
-    def test_double_click_includes_first_button_hold_in_interval(self):
+    def test_double_click_off_uses_base_interval(self):
+        self.check_double_click('off', 0.100)
+
+    def test_double_click_natural_includes_first_button_hold(self):
+        self.check_double_click('natural', 0.145)
+
+    def test_double_click_calm_uses_its_own_interval(self):
+        self.check_double_click('calm', 0.180)
+
+    def check_double_click(self, profile, expected):
         now = 0.0
         events = []
 
@@ -36,16 +46,18 @@ class ChatWindowTests(unittest.TestCase):
             nonlocal now
             now += seconds
 
-        # 模拟 calm 档最长按住时间（90 ms），实际调用两次底层单击。
+        # 按住时间和双击总间隔都取该档上限，检查首次按住耗时没有重复计入。
         self.wx._list_top_windows = Mock(side_effect=[[], [], [self.window]])
         with patch('uiautomation.WalkControl', return_value=[(self.row, 0)]), \
              patch('time.sleep', sleep), patch('time.perf_counter', lambda: now), \
-             patch('wechatauto.rhythm.nap', lambda base: sleep(base * 1.8)), \
+             patch.object(rhythm, 'profile', return_value=rhythm.PROFILES[profile]), \
+             patch.object(rhythm._rng, 'uniform', lambda lo, hi: hi), \
              patch('ctypes.windll.user32.mouse_event',
                    side_effect=lambda flag, *args: events.append((flag, now))):
             self.assertEqual(self.wx._open_chat_window('测试'), 2)
         self.assertEqual([flag for flag, _ in events], [2, 4, 2, 4])
-        self.assertAlmostEqual(events[2][1] - events[0][1], 0.1)
+        self.assertAlmostEqual(events[1][1] - events[0][1], expected / 2)
+        self.assertAlmostEqual(events[2][1] - events[0][1], expected)
         self.uia._set_cursor.assert_called_once_with(60, 20)
         self.uia._clear_transparent.assert_called_once_with(60, 20)
         self.uia._restore_transparent.assert_called_once_with([(1, 2)])
