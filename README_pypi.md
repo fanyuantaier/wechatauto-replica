@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.10
+> 当前版本：1.3.0.11
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,11 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.11（2026-12-18）
+
+- **合并社区 PR #75（致谢 @cndyx）：修复 `ChatWindow()` 双击间隔过长导致独立窗口偶尔打不开。** 原实现两次单击各走一遍完整 `_click_at`，`natural` 档下从第一次按下到第二次按下需要 430–596 ms，可能超过本机约 500 ms 的双击时限。现在把双击作为一个动作处理：以 100 ms 为基准按当前节奏档位取一次倍率（`natural` 100–145 ms、`calm` 最高 180 ms、`off` 100 ms），首次按住时间计入总间隔，定位与透明层处理只做一轮，并保留已有窗口复用与右键菜单回退。
+- 验证：`tests/` 131/131（新增 5 条双击时序回归）、离线 selftest 591/591；作者在微信 4.2.1.11 真机 6 轮直接开窗并正确绑定。
 
 ### v1.3.0.10（2026-12-15）
 
@@ -1177,7 +1182,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.10 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.11 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -1380,6 +1385,11 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.11 (2026-12-18)
+
+- **Merge community PR #75 (thanks @cndyx): fix `ChatWindow()` double-click interval causing standalone windows to occasionally fail to open.** The old code ran two full `_click_at` calls; under `natural` the gap between the two button-downs was 430-596 ms, possibly exceeding the local ~500 ms double-click limit. The double-click is now one action with a 100 ms base scaled once by the current rhythm profile (`natural` 100-145 ms, `calm` up to 180 ms, `off` 100 ms); the first hold time counts toward the interval, positioning and transparent-layer handling run once, and existing-window reuse plus the context-menu fallback are kept.
+- Verification: `tests/` 131/131 (5 new double-click timing checks); offline selftest 591/591; the author verified 6 rounds on live WeChat 4.2.1.11 opening and binding the window directly.
 
 ### v1.3.0.10 (2026-12-15)
 

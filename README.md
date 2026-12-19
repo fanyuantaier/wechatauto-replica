@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.10 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.11 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,11 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.11 (2026-12-18)
+
+- **Merge community PR #75 (thanks @cndyx): fix `ChatWindow()` double-click interval causing standalone windows to occasionally fail to open.** The old code ran two full `_click_at` calls; under `natural` the gap between the two button-downs was 430-596 ms, possibly exceeding the local ~500 ms double-click limit. The double-click is now one action with a 100 ms base scaled once by the current rhythm profile (`natural` 100-145 ms, `calm` up to 180 ms, `off` 100 ms); the first hold time counts toward the interval, positioning and transparent-layer handling run once, and existing-window reuse plus the context-menu fallback are kept.
+- Verification: `tests/` 131/131 (5 new double-click timing checks); offline selftest 591/591; the author verified 6 rounds on live WeChat 4.2.1.11 opening and binding the window directly.
 
 ### v1.3.0.10 (2026-12-15)
 
