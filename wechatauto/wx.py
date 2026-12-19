@@ -1801,11 +1801,9 @@ class WeChat(Chat, Listener):
     def _open_chat_window(self, who: str, timeout: float = 10.0) -> Optional[int]:
         """双击会话列表里 ``who`` 那一行，打开独立聊天窗，返回其 HWND。
 
-        4.2.0 实测：双击必须点在行的**消息预览区**（行内 x≈60%），点头像区
-        无效；两次 Click 间隔 ≤120ms 才构成双击。若同名独立窗已开则直接
-        复用（不重复双击——再双击一次会把它关掉）。
+        4.2.0 实测：双击行内的消息预览区（x≈60%），点头像区无效。
+        同名独立窗已打开时直接复用，再次双击会把它关掉。
         """
-        import ctypes
         import time as _t
 
         # 已开着的独立窗（顶层、非主窗、标题恰为 who）直接复用
@@ -1822,8 +1820,7 @@ class WeChat(Chat, Listener):
         if not uia.open_chat(who):
             wxlog.debug("独立窗：主窗里打不开会话 %r", who)
             return None
-        import time as _tt
-        _tt.sleep(0.8)
+        _t.sleep(0.8)
         main = uia._find_main()
         if main is None:
             return None
@@ -1840,14 +1837,9 @@ class WeChat(Chat, Listener):
         r = cell.BoundingRectangle
         cx = int(r.left + (r.right - r.left) * 0.6)   # 消息预览区，点头像无效
         cy = int((r.top + r.bottom) // 2)
-        user32 = ctypes.windll.user32
         before = {w["hwnd"] for w in self._list_top_windows()}
-        # 会话行在主窗内，落点必属微信；双击目标=行的消息预览区（头像区无效）
-        uia._set_cursor(cx, cy)
-        _t.sleep(0.2)
-        uia._click_at(cx, cy)
-        _t.sleep(0.06)
-        uia._click_at(cx, cy)
+        # 定位、处理渲染层和前后等待只做一次，避免两次单击的等待叠加。
+        uia._click_at(cx, cy, double=True)
         deadline = _t.time() + timeout
         while _t.time() < deadline:
             for w in self._list_top_windows():
@@ -1855,8 +1847,7 @@ class WeChat(Chat, Listener):
                         and w["cls"].startswith("Qt"):
                     return w["hwnd"]
             _t.sleep(0.25)
-        # 4.2.0.53：双击不再打开独立窗，但会话行右键菜单的「独立窗口显示」仍可靠
-        # （4.2.0.11/4.2.0.53 双平台验证）。重物化树 → 右键 → 点菜单项。
+        # 双击未开窗时，回退到会话行右键菜单的「独立窗口显示」。
         uia.ensure_materialized(force=True)
         main = uia._find_main()
         if main is None:
