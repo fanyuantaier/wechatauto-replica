@@ -829,18 +829,29 @@ D:\微信文件\xwechat_files\<wxid>_xxxx\db_storage\
   `message_resource.SenderName2Id` 反查微信号）、`server_id`、
   `packed_info_data`（图片/视频 md5）、`sort_seq`。
 
-### 2.4 WAL 增量合并（已修复）
+### 2.4 WAL 快路径与回退合并
 
 微信 `-wal` 是预分配文件：checkpoint 时 WAL 头 salt+1 并清零写游标，但
-**旧世代帧仍留在文件中**。若合并时不过滤帧盐，会把过期页覆盖进主库导致
-`database disk image is malformed`。修复方案：
+**旧世代帧仍留在文件中**。新消息在 checkpoint 之前已经提交进 WAL；只读
+主库要等约 10 秒。现在默认先走 `wal_fastpath.py`（格式依据 Tencent/wcdb
+BSD-3-Clause，见仓库根 `NOTICE`）：
 
-- `_merge_wal` 读取 WAL 头后**仅合并 salt 与当前 WAL 头一致的帧**，
-  旧世代帧直接跳过；
-- 缓存 stamp 加入版本号 `STAMP_VERSION=2`，旧损坏缓存自动强制全量重建；
-- 合并结果用 `PRAGMA integrity_check` 校验，失败自动重试全量重建。
+- 读 `-shm` 的 `salt / maxFrame / backfill`（两份 Header 一致性校验）；
+- 按 WAL 头的本机字节序累计校验和逐帧校验，只应用最后一个
+  `truncate != 0` commit 帧之前的页，未提交尾部丢弃；
+- 页解密后 patch 到已解密缓存；仅 WAL 追加时直接增量 patch 已有缓存，
+  stamp 记录源库/WAL 签名、shm 原始 136 字节内容指纹与
+  salt/maxFrame/backfill/truncate，WAL 重置（salt 换代）触发全量重建；
+- `truncate` 受当前页数/shm 页数/待写页号上界保护（只增不缩）；
+- shm 缺失/损坏、校验失败或快路径 patch 失败时回退旧 `_merge_wal`
+  （salt 过滤 + 最后一个 commit 帧）与仅主库快照；
+- 合法 shm 下扫描成功（含空结果）即视为权威，不再走旧 `_merge_wal`
+  的“异常 WAL 找不到 commit 帧时全合并”兼容分支；
+- 合并结果用 `PRAGMA quick_check` 校验；WCDB 环形 WAL 留下的
+  `Page N: never used` 账目空洞只放行该一种报告。
 
-验证：contact.db 合并后 integrity OK，2354 个联系人全部可查。
+验证：离线 160 项单测通过（含 29 项 WAL 快路径测试）；本机微信 4.2.1.11
+实际 `-shm`/`-wal` 头的 salt 与校验和核对一致。
 
 ### 2.5 媒体存储与解密（图片 v2 格式）
 

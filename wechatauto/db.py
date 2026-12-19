@@ -44,7 +44,7 @@ from wechatauto.logger import wxlog
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
-STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写）
+STAMP_VERSION = 4  # v4: 13 段 stamp（源库/WAL 签名 + 快路径状态 + shm 原始 136B 内容指纹）；v3 及更旧自动全量重建一次
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
@@ -1817,12 +1817,270 @@ class WeChatDB:
         with self._build_lock_for(rel):
             return self._open_unlocked(rel)
 
+    @staticmethod
+    def _read_stamp(stamp: str) -> Optional[dict]:
+        """读缓存 stamp；版本不符/损坏按无缓存处理（触发一次全量重建）。"""
+        if not os.path.exists(stamp):
+            return None
+        try:
+            with open(stamp, "r") as f:
+                parts = f.read().split(",")
+            old = {
+                "ver": int(parts[0]),
+                "mtime": float(parts[1]),
+                "size": int(parts[2]),
+                "wal_mtime": float(parts[3]),
+                "wal_size": int(parts[4]),
+                "applied": int(parts[5]),
+                "fast": 0,
+                "salt": (0, 0),
+                "max_frame": -1,
+                "backfill": 0,
+                "truncate": 0,
+                "shm_fp": "-",
+            }
+            if len(parts) != 13:
+                return None
+            old.update(
+                fast=int(parts[6]),
+                salt=(int(parts[7]), int(parts[8])),
+                max_frame=int(parts[9]),
+                backfill=int(parts[10]),
+                truncate=int(parts[11]),
+                shm_fp=parts[12] or "-",
+            )
+            if old["ver"] != STAMP_VERSION:
+                return None
+            return old
+        except (ValueError, OSError, IndexError):
+            return None
+
+    @staticmethod
+    def _write_stamp(stamp: str, src_mtime: float, src_size: int,
+                     wal_mtime: float, wal_size: int, applied: int,
+                     fast: int = 0, salt: Tuple[int, int] = (0, 0),
+                     max_frame: int = -1, backfill: int = 0,
+                     truncate: int = 0, shm_fp: str = "-") -> None:
+        """原子写 stamp：源库/WAL 签名 + shm 内容指纹 + 快路径已应用到哪一帧。"""
+        try:
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            tmp = "%s.%d.%x.tmp" % (stamp, os.getpid(), threading.get_ident())
+            with open(tmp, "w") as f:
+                f.write("%d,%r,%d,%r,%d,%d,%d,%d,%d,%d,%d,%d,%s"
+                        % (STAMP_VERSION, src_mtime, src_size,
+                           wal_mtime, wal_size, applied,
+                           int(fast), int(salt[0]), int(salt[1]),
+                           int(max_frame), int(backfill), int(truncate),
+                           shm_fp or "-"))
+            os.replace(tmp, stamp)
+        except OSError as exc:
+            wxlog.debug("写 stamp 失败（%s）：%r", stamp, exc)
+
+    def _fastpath_apply_pages(self, path: str, result, key: bytes) -> None:
+        """把快路径扫描结果 patch 到临时 SQLite 文件（带 truncate 上界保护）。"""
+        from . import wal_fastpath
+        current_pages = (os.path.getsize(path) + PAGE_SZ - 1) // PAGE_SZ
+        ceiling = max(current_pages,
+                      max(result.pages) if result.pages else 0,
+                      int(getattr(result, "page_count", 0) or 0))
+        wal_fastpath.apply_pages_to_file(
+            path, result.pages, result.truncate, PAGE_SZ,
+            plaintext_header=(len(key) == 48), max_pages=ceiling)
+
+    def _try_fastpath_cache_update(
+            self, rel: str, src: str, wal_path: str, dst: str, stamp: str,
+            key: bytes, old: dict, src_mtime: float, src_size: int,
+            wal_mtime: float, wal_size: int) -> bool:
+        """仅 WAL/shm 变化时，在已有解密缓存上增量 patch 已提交帧。
+
+        返回 True 表示缓存/stamp 已处理完（无需全量重建）；False 表示需要
+        走全量重建（shm 缺失、WAL 重置、checkpoint 推进或校验失败）。
+        """
+        from . import wal_fastpath
+        if old.get("fast") != 1 or old.get("max_frame", -1) < 0:
+            return False
+        if not (wal_path and wal_size > self.WAL_HEADER_SZ):
+            return False
+        shm_path = src + "-shm"
+        shm_snap = wal_fastpath.read_shm_snapshot(shm_path)
+        if shm_snap is None:
+            return False
+        shm, shm_fp = shm_snap
+        old_salt = tuple(old.get("salt") or (0, 0))
+        if (shm.salt != old_salt
+                or shm.backfill != old.get("backfill", 0)
+                or shm.max_frame < old.get("max_frame", -1)):
+            return False
+        wal_changed = (old["wal_mtime"] != wal_mtime
+                       or old["wal_size"] != wal_size)
+        if shm.max_frame == old["max_frame"] and not wal_changed:
+            # WAL 没变，只有 shm 元数据刷新：缓存仍是同一提交快照，只刷新
+            # stamp 的 shm 签名避免下轮重复判断。
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              old.get("applied", 0), 1, old_salt,
+                              old["max_frame"], old["backfill"],
+                              old.get("truncate", 0), shm_fp)
+            return True
+        # 注意：maxFrame 没变也可能有 WAL 变化（shm 落后于 WAL 提交，或
+        # 未提交尾帧原地变成 commit）→ 必须交给扫描器按 WAL 文件签名重扫。
+        try:
+            result = wal_fastpath.scan_committed_ex(
+                src, wal_path, shm_path, PAGE_SZ, key)
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug("WAL 快路径扫描异常（%s）：%r", rel, exc)
+            return False
+        if result is None:
+            return False
+        if (result.salt != old_salt
+                or result.backfill != old.get("backfill", 0)
+                or result.max_frame < old["max_frame"]):
+            return False
+        # 扫描期间源库/WAL/shm 若被 checkpoint 或重置，缓存基线与结果可能
+        # 来自不同快照；本轮放弃，下一轮走全量重建。
+        if (os.path.getmtime(src) != src_mtime
+                or os.path.getsize(src) != src_size
+                or os.path.getmtime(wal_path) != wal_mtime
+                or os.path.getsize(wal_path) != wal_size):
+            return False
+        shm_after = wal_fastpath.read_shm_snapshot(shm_path)
+        if (shm_after is None or shm_after[0].salt != result.salt
+                or shm_after[0].backfill != result.backfill
+                or shm_after[0].max_frame != result.max_frame
+                or shm_after[1] != result.shm_fp):
+            return False
+        if not result.pages and result.truncate == 0:
+            # 只有未提交尾部/无已提交页：缓存内容不变；stamp 记录本次扫描
+            # 对应的 shm 快照，下次 WAL 或 shm 变化仍会重新检查。
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              old.get("applied", 0), 1, result.salt,
+                              result.max_frame, result.backfill,
+                              old.get("truncate", 0), result.shm_fp)
+            return True
+        patch_tmp = "%s.%d.%x.tmp" % (dst, os.getpid(), threading.get_ident())
+        try:
+            shutil.copyfile(dst, patch_tmp)
+            self._fastpath_apply_pages(patch_tmp, result, key)
+            if not self._check_merged(patch_tmp):
+                wxlog.debug("WAL 快路径增量 patch 校验失败，改用全量重建: %s", rel)
+                return False
+            if (os.path.getmtime(src) != src_mtime
+                    or os.path.getsize(src) != src_size
+                    or os.path.getmtime(wal_path) != wal_mtime
+                    or os.path.getsize(wal_path) != wal_size):
+                return False
+            shm_after2 = wal_fastpath.read_shm_snapshot(shm_path)
+            if (shm_after2 is None or shm_after2[0].salt != result.salt
+                    or shm_after2[0].backfill != result.backfill
+                    or shm_after2[0].max_frame != result.max_frame
+                    or shm_after2[1] != result.shm_fp):
+                return False
+            # 同 workdir 多实例/多进程并发：stamp 已被别人改过则放弃本次替换
+            if self._read_stamp(stamp) != old:
+                return False
+            try:
+                os.replace(patch_tmp, dst)
+            except OSError as exc:
+                wxlog.debug("WAL 快路径增量替换缓存失败（%s）：%r", rel, exc)
+                return False
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              len(result.pages), 1, result.salt,
+                              result.max_frame, result.backfill, result.truncate,
+                              result.shm_fp)
+            wxlog.debug("%s WAL 快路径已应用 %d 页（salt=%s maxFrame=%d "
+                        "backfill=%d truncate=%d）",
+                        rel, len(result.pages), result.salt,
+                        result.max_frame, result.backfill, result.truncate)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug("WAL 快路径增量 patch 异常（%s）：%r", rel, exc)
+            return False
+        finally:
+            try:
+                if os.path.exists(patch_tmp):
+                    os.remove(patch_tmp)
+            except OSError:
+                pass
+
+    def _merge_wal_into_best(self, rel: str, best: str, merged: str,
+                             src: str, wal_path: str, key: bytes):
+        """把 -wal 已提交页合并进 best（优先快路径，失败回退旧 ``_merge_wal``）。
+
+        返回 ``(applied, fast, salt, max_frame, backfill, truncate,
+        shm_fp, ok)``。
+
+        合法 shm 下快路径扫描成功（哪怕结果为空）即视为权威：不再调用旧
+        ``_merge_wal`` 的“找不到 commit 帧时全合并 salt 匹配帧”兼容分支；
+        只有 shm 缺失/损坏/校验失败或快路径合并失败才回退旧路径。
+        """
+        from . import wal_fastpath
+        shm_path = src + "-shm"
+        try:
+            src_sig = (os.path.getmtime(src), os.path.getsize(src),
+                       os.path.getmtime(wal_path), os.path.getsize(wal_path))
+        except OSError:
+            src_sig = None
+        fast_result = None
+        try:
+            fast_result = wal_fastpath.scan_committed_ex(
+                src, wal_path, shm_path, PAGE_SZ, key, use_cache=True)
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug('WAL 快路径扫描异常：%r', exc)
+        if fast_result is not None:
+            fast_ok = True
+            if fast_result.pages or fast_result.truncate:
+                try:
+                    shutil.copyfile(best, merged)
+                    self._fastpath_apply_pages(merged, fast_result, key)
+                    if not self._check_merged(merged):
+                        raise ValueError("快路径合并结果校验失败")
+                    # 扫描/合并期间源库或 shm 变化则丢弃本次快路径结果
+                    if src_sig is not None and (
+                            os.path.getmtime(src), os.path.getsize(src),
+                            os.path.getmtime(wal_path),
+                            os.path.getsize(wal_path)) != src_sig:
+                        raise ValueError("快路径合并期间源库/WAL 变化")
+                    shm_now = wal_fastpath.read_shm_snapshot(shm_path)
+                    if (shm_now is None or shm_now[0].salt != fast_result.salt
+                            or shm_now[0].backfill != fast_result.backfill
+                            or shm_now[0].max_frame != fast_result.max_frame
+                            or shm_now[1] != fast_result.shm_fp):
+                        raise ValueError("快路径合并期间 shm 变化")
+                    os.replace(merged, best)
+                except Exception as exc:  # noqa: BLE001
+                    fast_ok = False
+                    wxlog.debug('WAL 快路径合并失败（%s），回退旧 _merge_wal: %s',
+                                exc, rel)
+            if fast_ok:
+                return (len(fast_result.pages), 1, fast_result.salt,
+                        fast_result.max_frame, fast_result.backfill,
+                        fast_result.truncate, fast_result.shm_fp, True)
+        # shm 缺失/损坏、帧校验不过或快路径合并失败：回退旧路径兼容。
+        ok_wal = False
+        got = 0
+        for attempt in range(1, 4):
+            try:
+                shutil.copyfile(best, merged)
+                got = self._merge_wal(merged, wal_path, key, 0)
+                if self._check_merged(merged):
+                    os.replace(merged, best)
+                    ok_wal = True
+                    break
+            except Exception as exc:  # noqa: BLE001
+                wxlog.debug('WAL 合并第 %d 次失败：%r' % (attempt, exc))
+            time.sleep(0.3)
+        stamp_shm_fp = wal_fastpath.shm_fingerprint(shm_path)
+        if not ok_wal:
+            wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
+                          '（可能缺少最近消息）: %s' % rel)
+            return (-1, 0, (0, 0), -1, 0, 0, stamp_shm_fp, False)
+        return (got, 0, (0, 0), -1, 0, 0, stamp_shm_fp, True)
+
     def _open_unlocked(self, rel: str) -> sqlite3.Connection:
         """打开解密(并合并 -wal 增量)后的只读库。
 
         解密结果缓存到 workdir；主库或 WAL 有变化时：
         - 主库被 checkpoint 改写（mtime/size 变化）或 WAL 被重置 → 全量重建；
-        - 仅 WAL 追加了新帧 → 增量合并新帧（秒级）。
+        - 仅 WAL 追加了新帧 → 走 WCDB ``-shm`` 快路径，只 patch 已提交页。
         """
         if rel not in self._keys:
             self._auto_diagnose_key_failure(rel)
@@ -1855,26 +2113,24 @@ class WeChatDB:
         wal_path = self._wal_path(rel)
         wal_mtime = os.path.getmtime(wal_path) if wal_path else 0.0
         wal_size = os.path.getsize(wal_path) if wal_path else 0
+        from . import wal_fastpath
+        shm_path = src + "-shm"
+        shm_fp = wal_fastpath.shm_fingerprint(shm_path)
         stamp = dst + ".stamp"
-        old = None
-        if os.path.exists(stamp):
-            try:
-                with open(stamp, "r") as f:
-                    parts = f.read().split(",")
-                old = {
-                    "ver": int(parts[0]),
-                    "mtime": float(parts[1]),
-                    "size": int(parts[2]),
-                    "wal_mtime": float(parts[3]),
-                    "wal_size": int(parts[4]),
-                    "applied": int(parts[5]),
-                }
-                if old["ver"] != STAMP_VERSION:
-                    old = None
-            except (ValueError, OSError, IndexError):
-                old = None
+        old = self._read_stamp(stamp)
         build = (not old or old["mtime"] != src_mtime or old["size"] != src_size
-                 or old["wal_mtime"] != wal_mtime or old["wal_size"] != wal_size)
+                 or old["wal_mtime"] != wal_mtime or old["wal_size"] != wal_size
+                 or old["shm_fp"] != shm_fp)
+        if (build and old is not None and os.path.exists(dst)
+                and old["mtime"] == src_mtime and old["size"] == src_size):
+            try:
+                if self._try_fastpath_cache_update(
+                        rel, src, wal_path or "", dst, stamp, key, old,
+                        src_mtime, src_size, wal_mtime, wal_size):
+                    build = False
+            except Exception as exc:  # noqa: BLE001 — 增量失败一律回退全量重建
+                wxlog.debug("%s WAL 快路径增量更新异常，改走全量重建: %r",
+                            rel, exc)
         # 构建策略：**先做主库自洽快照当底线，再尝试合并 WAL**。
         # 主库在上次 checkpoint 时是自洽的（SQLite 保证），所以「仅解密主库」
         # 一定可读，代价是可能缺最近少量消息；WAL 合并成功则用更新的那份。
@@ -1885,7 +2141,6 @@ class WeChatDB:
         # 几百个会话同时开库时必现）。唯一命名后异常退出会留下残留文件，故构建前
         # 顺手清掉 10 分钟前的陈旧中间产物。
         tmp = "%s.%d.%x.tmp" % (dst, os.getpid(), threading.get_ident())
-        applied = 0
         if build:
             for stale in glob.glob(dst + ".*.tmp*"):
                 try:
@@ -1895,48 +2150,83 @@ class WeChatDB:
                     pass
             # 微信 checkpoint 会**就地改写主库页**：单次读取可能读到“撕裂”状态
             # （页头与内容来自不同时刻）→ quick_check 会失败。故解密后必须校验，
-            # 失败就重读（每次重读都是一次新的快照）。
-            best = None
-            for attempt in range(1, 5):
-                self._decrypt_file(src, tmp, key)
-                if self._check_merged(tmp):
-                    best = tmp
-                    break
-                wxlog.debug('主库解密快照校验失败（第 %d/4 次）: %s' % (attempt, rel))
-                time.sleep(0.35)
-            if best is None:
+            # 失败就重读（每次重读都是一次新的快照）。此外，主库在解密/合并
+            # 期间若被 checkpoint 改写，旧主库快照会与新 WAL backfill 不匹配
+            # （跳过已 checkpoint 的帧）→ 整轮重试，绝不把混合快照写进缓存。
+            built = False
+            for build_try in range(1, 4):
+                try:
+                    cur_src_mtime = os.path.getmtime(src)
+                    cur_src_size = os.path.getsize(src)
+                    cur_wal_path = self._wal_path(rel)
+                    cur_wal_mtime = (os.path.getmtime(cur_wal_path)
+                                     if cur_wal_path else 0.0)
+                    cur_wal_size = (os.path.getsize(cur_wal_path)
+                                    if cur_wal_path else 0)
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                cur_shm_fp = wal_fastpath.shm_fingerprint(shm_path)
+                best = None
+                for attempt in range(1, 5):
+                    self._decrypt_file(src, tmp, key)
+                    if self._check_merged(tmp):
+                        best = tmp
+                        break
+                    wxlog.debug('主库解密快照校验失败（第 %d/4 次）: %s' % (attempt, rel))
+                    time.sleep(0.35)
+                if best is None:
+                    if os.path.exists(dst) and self._check_merged(dst):
+                        wxlog.warning('主库持续处于撕裂状态，改用上一份可用副本（可能略旧）: %s'
+                                      % rel)
+                        build = False
+                        break
+                    raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): %s" % rel)
+                try:
+                    if ((os.path.getmtime(src), os.path.getsize(src))
+                            != (cur_src_mtime, cur_src_size)):
+                        wxlog.debug('主库快照解密期间被 checkpoint 改写，重试'
+                                    '（第 %d/3 轮）: %s' % (build_try, rel))
+                        time.sleep(0.2)
+                        continue
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                best_applied = 0
+                fast = 0
+                salt = (0, 0)
+                max_frame = -1
+                backfill = 0
+                truncate = 0
+                stamp_shm_fp = cur_shm_fp
+                if cur_wal_path and cur_wal_size > self.WAL_HEADER_SZ:
+                    merged = tmp + ".wal"
+                    (best_applied, fast, salt, max_frame, backfill, truncate,
+                     stamp_shm_fp, _ok_wal) = self._merge_wal_into_best(
+                        rel, best, merged, src, cur_wal_path, key)
+                try:
+                    if ((os.path.getmtime(src), os.path.getsize(src))
+                            != (cur_src_mtime, cur_src_size)):
+                        wxlog.debug('主库快照合并期间被 checkpoint 改写，重试'
+                                    '（第 %d/3 轮）: %s' % (build_try, rel))
+                        time.sleep(0.2)
+                        continue
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                os.replace(best, dst)
+                self._write_stamp(stamp, cur_src_mtime, cur_src_size,
+                                  cur_wal_mtime, cur_wal_size, best_applied,
+                                  fast, salt, max_frame, backfill, truncate,
+                                  stamp_shm_fp)
+                built = True
+                break
+            if not built and build:
                 if os.path.exists(dst) and self._check_merged(dst):
-                    wxlog.warning('主库持续处于撕裂状态，改用上一份可用副本（可能略旧）: %s'
+                    wxlog.warning('主库快照持续变化，改用上一份可用副本（可能略旧）: %s'
                                   % rel)
-                    build = False
                 else:
                     raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): %s" % rel)
-            if build:
-                best_applied = 0
-                if wal_path and wal_size > self.WAL_HEADER_SZ:
-                    merged = tmp + ".wal"
-                    ok_wal = False
-                    for attempt in range(1, 4):
-                        try:
-                            shutil.copyfile(best, merged)
-                            got = self._merge_wal(merged, wal_path, key, 0)
-                            if self._check_merged(merged):
-                                os.replace(merged, best)
-                                best_applied, ok_wal = got, True
-                                break
-                        except Exception as exc:
-                            wxlog.debug('WAL 合并第 %d 次失败：%r' % (attempt, exc))
-                        time.sleep(0.3)
-                    if not ok_wal:
-                        best_applied = -1          # 标记：本轮未合并 WAL
-                        wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
-                                      '（可能缺少最近消息）: %s' % rel)
-                os.replace(best, dst)
-                applied = best_applied
-                os.makedirs(os.path.dirname(stamp), exist_ok=True)
-                with open(stamp, "w") as f:
-                    f.write("%d,%r,%d,%r,%d,%d"
-                            % (STAMP_VERSION, src_mtime, src_size, wal_mtime, wal_size, applied))
             build = False
         conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -1951,6 +2241,11 @@ class WeChatDB:
         schema 树可能仍正常，但表数据页已损坏，直到 SELECT 才抛
         "database disk image is malformed"。这里用 PRAGMA quick_check
         全库校验（含数据页与索引页），损坏时返回 False，触发全量重建重试。
+
+        WCDB 环形 WAL 的 commit/truncate 与主库快照不同步时，会在
+        message_*.db 留下“账目空洞”：quick_check 只报 ``Page N: never
+        used``，这些页既不被 b-tree 引用也不在 freelist，库完全可读。
+        只放行**全部都是 never used** 的报告；混入任何其它错误仍拒绝。
         """
         try:
             conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
@@ -1958,7 +2253,20 @@ class WeChatDB:
                 rows = conn.execute("PRAGMA quick_check").fetchall()
             finally:
                 conn.close()
-            return bool(rows) and all(str(r[0]) == "ok" for r in rows)
+            saw_valid = False
+            for row in rows:
+                for line in str(row[0]).splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("*** in database main ***"):
+                        continue
+                    if line == "ok":
+                        saw_valid = True
+                        continue
+                    if re.match(r"^Page \d+(?::| is) never used$", line):
+                        saw_valid = True
+                        continue
+                    return False
+            return saw_valid
         except sqlite3.Error:
             return False
 
@@ -2014,9 +2322,11 @@ class WeChatDB:
                     pt = _decrypt_page(key, page, pgno)
                     if pgno == 1:
                         # 明文头模式（48B key）页 1 解密后保留明文头，
-                        # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
+                        # 头部 magic 可能不是标准 SQLite；用页大小+版本字节
+                        # 兜底（rollback=\x01\x01，WAL 模式=\x02\x02）。
                         if len(key) == 48:
-                            if len(pt) < PAGE_SZ or pt[16:18] != b"\x01\x01":
+                            if (len(pt) < PAGE_SZ or pt[16:18] != b"\x10\x00"
+                                    or pt[18:20] not in (b"\x01\x01", b"\x02\x02")):
                                 continue
                         elif pt[:16] != b"SQLite format 3\x00":
                             continue
@@ -2121,6 +2431,13 @@ class WeChatDB:
 
         下一次 _open 会对每份库全量解密重建。media 图片等副产物不受影响。
         """
+        # 复位的另一半：wal_fastpath 进程内增量扫描缓存也保存已解密 WAL 页，
+        # 删了磁盘缓存却留着它会把同一批（可能是坏的）WAL 页注回新缓存。
+        try:
+            from . import wal_fastpath
+            wal_fastpath.clear_cache()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             names = os.listdir(self.workdir)
         except OSError:
