@@ -65,6 +65,13 @@ class WxParam:
     # 面板非空白、高亮行检测）不依赖 OCR，仍然可用。
     ENABLE_OCR: bool = True
 
+    # 是否允许「热激活」控件树：往运行中的微信进程 WriteProcessMemory 写 1 字节，
+    # 把 Weixin.dll 里的 Qt accessibility gate 置 1，让 UIA 能看到 mmui 子树。
+    # 默认开（行为不变）。关掉后既不写微信进程内存，也不改系统读屏标志；
+    # 所有 UIA 路径按「控件树不可用」直接失败/返回 False，由调用方降级到
+    # OCR + 坐标发送（等价于微信把控件树屏蔽了的状态）。
+    ENABLE_HOT_ACTIVATE: bool = True
+
 class WxResponse(dict):
     def __init__(self, status: str, message: str, data: dict = None):
         super().__init__(status=status, message=message, data=data)

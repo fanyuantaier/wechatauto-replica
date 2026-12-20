@@ -352,6 +352,8 @@ class WeChatUIA:
         ``ensure_window``，把 ``quick_send`` 整个打断（用户实测崩在 198MB DLL 的
         扫描循环里）。KeyboardInterrupt 属于 BaseException，不在此列，照常中断。
         """
+        if not _acc.hot_activate_enabled():
+            return False
         ok = False
         candidates = self._candidate_hwnds()
         if not candidates and getattr(self, 'hwnd', None) is not None:
@@ -641,6 +643,8 @@ class WeChatUIA:
         """
         if not force and self._find_main() is not None:
             return True
+        if not _acc.hot_activate_enabled():
+            return False
         scan = {}
         if not self._candidate_hwnds(scan):
             self._warn_gate_blocked(scan)
@@ -669,6 +673,9 @@ class WeChatUIA:
             return True
         self._win = None
         if not wake:
+            return False
+        # 关掉热激活后不会再有树物化，别白等 _wait_main 的十几秒，直接让调用方降级
+        if not _acc.hot_activate_enabled():
             return False
         try:
             if self._login_window() is not None:
