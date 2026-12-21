@@ -1037,12 +1037,12 @@ class Moment:
                     keyword: Optional[str]) -> Optional[int]:
         """返回目标在 db_posts 中的索引（最新在前，0=最顶部）。"""
         for i, f in enumerate(db_posts):
-            if publisher and f.get('nickname') == publisher:
-                return i
-            if keyword and keyword in f.get('text', ''):
+            publisher_matches = not publisher or f.get('nickname') == publisher
+            keyword_matches = not keyword or keyword in f.get('text', '')
+            if publisher_matches and keyword_matches and (publisher or keyword):
                 return i
         # 以关键词子串尽量宽松再找一次
-        if keyword:
+        if keyword and not publisher:
             for i, f in enumerate(db_posts):
                 if keyword in f.get('text', ''):
                     return i
@@ -1054,27 +1054,24 @@ class Moment:
 
         优先复用 item 的解析结果；取不到时退回匹配 control.Name 原文。
         """
-        if publisher:
-            try:
-                if item.publisher == publisher:
-                    return True
-            except Exception:
-                pass
-            name = (item.control.Name or '')
-            if publisher in name:
-                return True
-            return False
-        if keyword:
-            try:
-                if keyword in item.text:
-                    return True
-            except Exception:
-                pass
-            name = (item.control.Name or '')
-            if keyword in name:
-                return True
-            return False
-        return False
+        try:
+            name = item.control.Name or ''
+        except Exception:
+            name = ''
+
+        try:
+            publisher_matches = not publisher or item.publisher == publisher
+        except Exception:
+            publisher_matches = not publisher or publisher in name
+        if publisher and not publisher_matches:
+            publisher_matches = publisher in name
+        try:
+            keyword_matches = not keyword or keyword in item.text
+        except Exception:
+            keyword_matches = not keyword or keyword in name
+        if keyword and not keyword_matches:
+            keyword_matches = keyword in name
+        return bool((publisher or keyword) and publisher_matches and keyword_matches)
 
     def find_moment(self, publisher: Optional[str] = None,
                     keyword: Optional[str] = None,
@@ -3042,7 +3039,8 @@ class MomentDB:
         finally:
             conn.close()
 
-        feeds = [self.parse_feed(r["content"], r["user_name"]) for r in rows]
+        feeds = [self.parse_feed(r["content"], r["user_name"], tid=r["tid"])
+                 for r in rows]
         if want_since or want_until or want_key:
             out = []
             kw = keyword
@@ -3068,7 +3066,7 @@ class MomentDB:
             ).fetchone()
         finally:
             conn.close()
-        return self.parse_feed(r["content"], r["user_name"]) if r else None
+        return self.parse_feed(r["content"], r["user_name"], tid=r["tid"]) if r else None
 
     def get_my_moments(self, limit: int = 20) -> List[dict]:
         return self.get_moments(limit=limit, username=self.db.wxid)
@@ -3178,7 +3176,8 @@ class MomentDB:
     # ------------------------------------------------------------------
     # XML 解析
     # ------------------------------------------------------------------
-    def parse_feed(self, xml: str, fallback_user: str = "") -> dict:
+    def parse_feed(self, xml: str, fallback_user: str = "",
+                   tid: Optional[int] = None) -> dict:
         if isinstance(xml, bytes):
             xml = xml.decode("utf-8", "replace")
         m = re.search(r"<id>(\d+)</id>", xml)
@@ -3238,7 +3237,7 @@ class MomentDB:
 
         return {
             "id": feed_id,
-            "tid": fallback_user,
+            "tid": tid if tid is not None else feed_id,
             "username": author,
             "nickname": self._nick(author),
             "text": text,
