@@ -47,6 +47,7 @@ import numpy as np
 import uiautomation as auto
 
 from wechatauto.logger import wxlog
+from wechatauto.param import WxParam
 
 # 有 pywin32 就用它拿 pid（走 win32process），没有就退回纯 ctypes。
 # 这份探测必须**在本模块里**做：搬过来之后还去引用 uia_driver 的 _HAS_WIN32，
@@ -60,6 +61,21 @@ except Exception:                                   # pragma: no cover
 
 # 「扫不到可用窗口」这类失败每种原因一个进程只警告一次（长驻进程每轮都扫）
 _GATE_BLOCK_WARNED = set()
+
+# WxParam.ENABLE_HOT_ACTIVATE=False 时只提示一次
+_HOT_ACTIVATE_OFF_LOGGED = False
+
+
+def hot_activate_enabled() -> bool:
+    """WxParam.ENABLE_HOT_ACTIVATE 总闸：关掉后不写微信进程内存、不改读屏标志。"""
+    if getattr(WxParam, "ENABLE_HOT_ACTIVATE", True):
+        return True
+    global _HOT_ACTIVATE_OFF_LOGGED
+    if not _HOT_ACTIVATE_OFF_LOGGED:
+        _HOT_ACTIVATE_OFF_LOGGED = True
+        wxlog.info("WxParam.ENABLE_HOT_ACTIVATE=False：不热激活控件树（不写微信进程内存），"
+                   "UIA 路径按控件树不可用处理，由调用方降级到 OCR/坐标")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +209,8 @@ class AccessibilityGate:
     @staticmethod
     def _set_screen_reader_flag(enable: bool) -> bool:
         """开/关读屏标志，返回**读回**的实际状态（没开上就警告，别静默）。"""
+        if not hot_activate_enabled():
+            return False
         try:
             ok = _spi_screen_reader(enable)
         except Exception as e:
@@ -532,6 +550,8 @@ class AccessibilityGate:
         校验：版本升级后 gate RVA 会漂移，校验失败即回滚该字节并尝试下一个
         候选；成功则按 DLL 身份记入 _VERIFIED_GATE_RVA（下次优先使用）。
         """
+        if not hot_activate_enabled():
+            return False
         pid = cls._pid_from_hwnd(hwnd)
         if not pid:
             return False
@@ -632,6 +652,8 @@ def wake(hwnds, set_flag: bool = True, verify: bool = True,
     条路这次不可用」，调用方自己回落 OCR/坐标；不兜的话一个扫描异常会一路冒出
     `ensure_window`，把 `quick_send` 整个打断（用户实测崩在 198MB DLL 的扫描循环里）。
     """
+    if not hot_activate_enabled():
+        return False
     ok = False
     for hwnd in hwnds or []:
         try:
