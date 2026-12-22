@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.12 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
+> **Current version:** 1.3.0.13 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,12 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+### v1.3.0.13 (2026-12-22)
+
+- **Merge community PR #78 (thanks @zs936073909): `WxParam.ENABLE_HOT_ACTIVATE` opt-out switch.** Setting it to `False` short-circuits hot-activation before opening the WeChat process or calling `WriteProcessMemory`, skips `SPI_SETSCREENREADER`, and lets UIA paths return `False` promptly so callers fall back to OCR/coordinates. Default `True` keeps existing behavior unchanged.
+- **Merge community PR #82 (thanks @Muzi0336): Moments combined targeting and DB tid preservation (issues #79/#80).** `_target_idx()` and `_matches()` now require both `publisher` and `keyword` when both are given; `get_moments()` / `get_moment()` pass the database row's `tid` into `parse_feed(..., tid=...)`, with legacy `parse_feed` calls still using XML `<id>`.
+- **Safe unlike default (issue #81).** Cancelling a Moments like now only clicks an explicit "取消" entry; when the state is uncertain it returns a failure with `data={'state': 'unknown'}` instead of clicking "赞" (which could re-like on toggle-button versions). Callers needing toggle-button compatibility can pass `allow_toggle=True` or set `WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK = True`; results distinguish `cancelled` / `toggle_cancelled` / `unknown` / `failed`.
+- Verification: `tests/` 179/179 (13 new tests); offline selftest 603/603.
 
 ### v1.3.0.12 (2026-12-20)
 

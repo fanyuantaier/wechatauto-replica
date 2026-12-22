@@ -72,6 +72,11 @@ class WxParam:
     # OCR + 坐标发送（等价于微信把控件树屏蔽了的状态）。
     ENABLE_HOT_ACTIVATE: bool = True
 
+    # 取消朋友圈点赞时，若无法确认当前已点赞（没有明确「取消」入口，只有「赞」
+    # 切换按钮），默认直接失败，避免反向点赞。仅在明确需要兼容切换按钮版本时才
+    # 由调用方显式开启 MOMENT_UNLIKE_TOGGLE_FALLBACK。
+    MOMENT_UNLIKE_TOGGLE_FALLBACK: bool = False
+
 class WxResponse(dict):
     def __init__(self, status: str, message: str, data: dict = None):
         super().__init__(status=status, message=message, data=data)
