@@ -250,7 +250,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - **Merge community PR #78 (thanks @zs936073909): `WxParam.ENABLE_HOT_ACTIVATE` opt-out switch.** Setting it to `False` short-circuits hot-activation before opening the WeChat process or calling `WriteProcessMemory`, skips `SPI_SETSCREENREADER`, and lets UIA paths return `False` promptly so callers fall back to OCR/coordinates. Default `True` keeps existing behavior unchanged.
 - **Merge community PR #82 (thanks @Muzi0336): Moments combined targeting and DB tid preservation (issues #79/#80).** `_target_idx()` and `_matches()` now require both `publisher` and `keyword` when both are given; `get_moments()` / `get_moment()` pass the database row's `tid` into `parse_feed(..., tid=...)`, with legacy `parse_feed` calls still using XML `<id>`.
 - **Safe unlike default (issue #81).** Cancelling a Moments like now only clicks an explicit "取消" entry; when the state is uncertain it returns a failure with `data={'state': 'unknown'}` instead of clicking "赞" (which could re-like on toggle-button versions). Callers needing toggle-button compatibility can pass `allow_toggle=True` or set `WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK = True`; results distinguish `cancelled` / `toggle_cancelled` / `unknown` / `failed`.
-- Verification: `tests/` 179/179 (13 new tests); offline selftest 603/603.
+- Verification: `tests/` 179/179 (13 new tests); offline selftest 584/584.
 
 ### v1.3.0.12 (2026-12-20)
 

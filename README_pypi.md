@@ -120,7 +120,7 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 - **合并社区 PR #78（致谢 @zs936073909）：新增 `WxParam.ENABLE_HOT_ACTIVATE` 总开关。** 设为 `False` 后在打开微信进程 / 调用 `WriteProcessMemory` 之前短路返回，不调用 `SPI_SETSCREENREADER` 修改读屏标志；UIA 路径快速返回 `False`，由调用方降级到 OCR/坐标。默认 `True`，现有行为不变，适合不希望写运行中微信进程内存的集成场景。
 - **合并社区 PR #82（致谢 @Muzi0336）：修复朋友圈联合匹配并保留数据库 tid（#79/#80）。** 同时指定发布者与关键词时要求两者都命中，避免选错动态；`get_moments()` / `get_moment()` 将数据库行的 `tid` 传给 `parse_feed(..., tid=...)`，直接调用 `parse_feed` 仍沿用 XML `<id>`，旧调用保持兼容。
 - **取消朋友圈点赞默认严格安全（#81）。** 只在确认存在明确「取消」入口时执行；状态不明直接返回失败 `data={'state': 'unknown'}`，不点击「赞」，避免切换按钮版本反向点赞。兼容切换按钮版本可传 `allow_toggle=True` 或设置 `WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK = True`；返回结果以 `data['state']` 区分 `cancelled` / `toggle_cancelled` / `unknown` / `failed`。
-- 验证：`tests/` 179/179（新增 13 项）、离线 selftest 603/603。
+- 验证：`tests/` 179/179（新增 13 项）、离线 selftest 584/584。
 
 ### v1.3.0.12（2026-12-20）
 
