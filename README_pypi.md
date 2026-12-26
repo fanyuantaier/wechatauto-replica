@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.13
+> 当前版本：1.3.0.14
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,13 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.14（2026-12-26）
+
+- **修复 JPEG 头校验偏移，解决相机 Exif 原图被误判（issue #85，合并 PR #86）。** `_jpeg_like()` 此前把 JFIF/Exif 载荷读早了 1 字节（`pt[5:10]`），且 Exif 分支长度与 6 字节 `b"Exif\x00\x00"` 不匹配，还要求段长高字节为 0；导致 Exif APP1 段超过 255 字节的手机/相机原图、以及 APP2 ICC / APP5 / APP13 段头在 AES 密钥完全正确时仍被拒绝，最终落入内存扫描并报 `ImageKeyUnavailable`。现改为 `pt[6:11]`（JFIF）与 `pt[6:12]`（Exif），显式密钥/缓存/kvcomm/cfgDword 派生路径接受任意合法 JPEG 段标记且段长 ≥2；原始字节滑窗扫描保留严格白名单，防止随机密钥假阳性。
+- **内存扫描遵守 `image_key_scan_timeout`（issue #85 第 2 部分）。** deadline 从 `_scan_cfg_dword()` 透传给 `scan_cfg_dword_by_wxid()` / `scan_cfg_dword_by_xor()`，在打开进程前、每次 VirtualQueryEx 区域间与候选校验循环中检查过期，短超时不再阻塞 100–120 秒。
+- **已验证兼容微信 4.2.1.57**：数据库密钥、kvcomm 图片密钥派生正常，gate RVA 仍为 `0xbb79c08`，热激活后 UIA 深层树完整。
+- 验证：`tests/` 188/188（新增 9 项）、离线 selftest 584/584。
 
 ### v1.3.0.13（2026-12-22）
 
@@ -1206,7 +1213,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.13 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57)
+> **Current version:** 1.3.0.14 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 

@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.13 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57)
+> **Current version:** 1.3.0.14 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -244,6 +244,13 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.14 (2026-12-26)
+
+- **Fix JPEG header validation (issue #85, PR #86): camera Exif / large-segment originals no longer rejected.** `_jpeg_like()` read the JFIF/Exif payload one byte early (`pt[5:10]`) and required `pt[4] == 0`; standard Exif `APP1` segments (>255 bytes) and APP2 ICC / APP5 / APP13 headers were rejected even with a correct AES key, causing `ImageKeyUnavailable`. Payload offsets are now `pt[6:11]` for JFIF and `pt[6:12]` for `Exif\x00\x00`; key validation accepts any valid JPEG segment marker with segment length >= 2, while raw sliding-window scans keep the stricter marker whitelist to avoid false positives.
+- **Honor `image_key_scan_timeout` in cfgDword memory scans (issue #85 part 2).** The scan deadline is now passed through `_scan_cfg_dword()` into `scan_cfg_dword_by_wxid()` / `scan_cfg_dword_by_xor()` and checked before opening the process, between regions and during candidate validation, so a short timeout no longer blocks 100-120 s.
+- **Verified compatibility**: WeChat 4.2.1.57 (DB keys, kvcomm image-key derivation, gate RVA `0xbb79c08` unchanged).
+- Verification: `tests/` 188/188 (9 new tests); offline selftest 584/584.
 
 ### v1.3.0.13 (2026-12-22)
 
