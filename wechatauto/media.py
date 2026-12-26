@@ -289,6 +289,11 @@ class MediaDownloader:
         if not wxid:
             return None
 
+        deadline = self._image_key_scan_deadline
+
+        def expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
         def validate(n: int) -> bool:
             aes_key, _ = self.derive_image_keys(n, wxid)
             return self._validate_key(aes_key, probe)
@@ -296,6 +301,8 @@ class MediaDownloader:
         # 0) kvcomm 离线候选：key_<code>_*.statistic 文件名即 cfgDword，纯文件毫秒级。
         #    不需要微信进程在运行，也不需要扫内存。
         for code in _kvcomm_codes(self.db):
+            if expired():
+                return None
             try:
                 if validate(code):
                     return code
@@ -311,7 +318,10 @@ class MediaDownloader:
         from . import db as _dbmod
 
         for pid in pids:
-            found = _dbmod.scan_cfg_dword_by_wxid(pid, wxid, validate)
+            if expired():
+                return None
+            found = _dbmod.scan_cfg_dword_by_wxid(pid, wxid, validate,
+                                                   deadline=deadline)
             if found:
                 return found
         # 结构布局不成立时的兜底：缩略图统计出 XOR 密钥(=cfgDword&0xFF)，
@@ -319,7 +329,10 @@ class MediaDownloader:
         xor_key = self._get_xor_key(self._collect_templates())
         if xor_key is not None:
             for pid in pids:
-                found = _dbmod.scan_cfg_dword_by_xor(pid, xor_key, validate)
+                if expired():
+                    return None
+                found = _dbmod.scan_cfg_dword_by_xor(pid, xor_key, validate,
+                                                     deadline=deadline)
                 if found:
                     return found
         return None
