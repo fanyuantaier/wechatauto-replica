@@ -65,18 +65,27 @@ _FILE_TYPES = (49, (6 << 32) | 49)
 FORWARD_TYPE = (19 << 32) | 49
 
 
-def _jpeg_like(pt: bytes) -> bool:
-    # JPEG: SOI 之后必须是合法段标记。只查前 3 字节会让原始字节滑窗
-    # 命中大量假阳性（ff d8 ff + 随机字节）。真 key 解出的是 JFIF/Exif。
+# JPEG 首段可用标记：APPn / DQT / SOFn / DHT / DAC / SOS / DRI / DNL / COM。
+# RSTn、SOI、EOI、TEM 与 0xFF 填充不能作为 SOI 后的第一段。
+_JPEG_SEGMENT_MARKERS = tuple(range(0xC0, 0xD0)) + tuple(range(0xDA, 0xFF))
+_JPEG_STRICT_MARKERS = (0xE0, 0xE1, 0xE2, 0xDB, 0xC0, 0xC2, 0xDA, 0xEE)
+
+
+def _jpeg_like(pt: bytes, strict: bool = False) -> bool:
+    # JPEG: SOI(FF D8 FF) + 段标记，[4:6] 是 2 字节大端段长度，JFIF/Exif
+    # 载荷从第 6 字节开始。strict 用于原始字节滑窗穷举：随机密钥解出的
+    # 16 字节要更难凑成合法头，否则滑窗里会出现假阳性。
     if pt[:3] == b"\xff\xd8\xff":
-        if pt[3] == 0xE0 and pt[5:10] == b"JFIF\x00":
+        marker = pt[3]
+        if marker == 0xE0 and pt[6:11] == b"JFIF\x00":
             return True
-        if pt[3] == 0xE1 and pt[5:10] == b"Exif\x00\x00":
+        if marker == 0xE1 and pt[6:12] == b"Exif\x00\x00":
             return True
-        # 其余合法段标记，配合后续 00 长度高字节再收一层
-        if pt[3] in (0xE0, 0xE1, 0xE2, 0xDB, 0xC0, 0xC2, 0xDA, 0xEE) and pt[4] == 0:
-            return True
-        return False
+        if strict:
+            # 其余已知段标记，配合长度高字节为 0 再收一层
+            return marker in _JPEG_STRICT_MARKERS and pt[4] == 0
+        # 大段头（Exif/ICC/Photoshop 等段长 > 255）也属合法原图
+        return marker in _JPEG_SEGMENT_MARKERS and int.from_bytes(pt[4:6], "big") >= 2
     return (
         pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF")
         or pt[:4] == b"wxgf"  # 微信动画表情容器
@@ -508,7 +517,7 @@ class MediaDownloader:
                 return buf.raw[: br.value]
             return None
 
-        def _try_key(key16: bytes) -> bool:
+        def _try_key(key16: bytes, strict: bool = False) -> bool:
             try:
                 from cryptography.hazmat.primitives.ciphers import (
                     Cipher, algorithms, modes,
@@ -518,7 +527,7 @@ class MediaDownloader:
             except Exception as exc:
                 wxlog.debug(f'图片密钥试解失败：{exc!r}')
                 return False
-            return _jpeg_like(out)
+            return _jpeg_like(out, strict=strict)
 
         def _candidates(buf: bytes):
             for m in ASCII32_RE.finditer(buf):
@@ -563,7 +572,7 @@ class MediaDownloader:
                                 for key in _raw_candidates(buf):
                                     if time.monotonic() >= deadline:
                                         return None
-                                    if _try_key(key):
+                                    if _try_key(key, strict=True):
                                         # 16 字节原样返回（latin-1 可逆），不是 hex：
                                         # _validate_key/decrypt_image 都按 16 字节编码密钥。
                                         return key.decode("latin-1")
