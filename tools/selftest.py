@@ -4243,7 +4243,8 @@ def t_image_key_raw() -> None:
     # 假阳性被持久化，随后 _validate_key 严格复验失败 → refresh 永远 None。
     check("_try_key 不再用宽松 ff d8 ff 判据",
           'return out[:3] == b"\\xff\\xd8\\xff" or _jpeg_like(out)' not in msrc
-          and "return _jpeg_like(out)" in msrc)
+          and "return _jpeg_like(out, strict=strict)" in msrc
+          and "if _try_key(key, strict=True):" in msrc)
 
     # #68 (4.2.1.52)：单例/地标链失效时，按 wxid 结构定位 cfgDword 再派生验证。
     import wechatauto.db as dbmod
@@ -4259,7 +4260,10 @@ def t_image_key_raw() -> None:
     check("MediaDownloader 提供 _scan_cfg_dword",
           "def _scan_cfg_dword(" in msrc)
     check("结构失败后回退到 xor 兜底",
-          "scan_cfg_dword_by_xor(pid, xor_key, validate)" in msrc)
+          "scan_cfg_dword_by_xor(pid, xor_key, validate," in msrc)
+    check("cfgDword 内存扫描遵守 image_key_scan_timeout",
+          "deadline=deadline" in msrc
+          and "deadline: Optional[float] = None" in dsrc)
     # FakeDB（无微信进程）时新回退必须安全返回 None，而不是抛 AttributeError
     import types
     from wechatauto.media import MediaDownloader
