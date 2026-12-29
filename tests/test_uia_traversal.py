@@ -437,6 +437,18 @@ class BackgroundTests(ChatTree):
         self.windows.PostMessage.assert_not_called()
         drop.assert_not_called()
 
+    def test_background_blocks_legacy_split_input_and_submit(self):
+        gui = object.__new__(WeChatGUI)
+        blocked = Mock(side_effect=AssertionError('后台不能点击、粘贴或投递全局回车'))
+        gui.get_input_box = gui.wx_click = gui._pending_text_ok = blocked
+        gui._uia_edit_control = gui.copy_files_to_clipboard = blocked
+        for method, args in ((gui.focus_input, ()), (gui.input_text, ('文字',)),
+                             (gui.click_send, ()), (gui._paste_attachment_and_send, (__file__,)),
+                             (gui._paste_attachment_and_send_uia, (self.edit, __file__))):
+            with self.subTest(method=method.__name__):
+                self.assertFalse(method(*args))
+        blocked.assert_not_called()
+
     def test_foreground_file_requires_one_new_owned_menu_and_one_object(self):
         from wechatauto._uia_send import send
         menu = self.foreground_menu('粘贴')

@@ -1846,6 +1846,8 @@ class WeChatGUI:
         点击点取输入框顶部文本行附近（而非中心），避免点到下方
         表情/工具栏而无法聚焦。
         """
+        if WxParam.BACKGROUND_SEND:
+            return False
         if box is None:
             box = self.get_input_box()
         if not box:
@@ -1888,6 +1890,9 @@ class WeChatGUI:
         fast=True 时复用传入 box 走单次快速路径（分段连续发送用），
         失败即返回 False 由 send_msg 回退到完整流程。
         """
+        # 分步调用无法跨调用持续核对目标和草稿，后台只允许整次 send_msg。
+        if WxParam.BACKGROUND_SEND:
+            return False
         # 记下待发文本，交给随后的 click_send 在回车前回读比对
         self._pending_text = text
         if fast and box:
@@ -2016,6 +2021,8 @@ class WeChatGUI:
         False 既可能是发送前检查失败，也可能是回车已投递但未确认清空。
         _send_attempted 区分两者，后者不得由调用方重新输入或提交。
         """
+        if WxParam.BACKGROUND_SEND:
+            return False
         self._send_attempted = False
         pending = getattr(self, '_pending_text', None)
         self._pending_text = None
@@ -2416,6 +2423,8 @@ class WeChatGUI:
 
         box 可传入已探测好的输入框（连续发送附件时复用，避免重复探测）。
         """
+        if WxParam.BACKGROUND_SEND:
+            return False
         if not os.path.isfile(path):
             wxlog.debug(f'文件不存在：{path}')
             return False
@@ -2464,7 +2473,9 @@ class WeChatGUI:
             return None
 
     def _paste_attachment_and_send_uia(self, edit, path: str) -> bool:
-        """UIA 通路粘贴附件并发送（4.2.0 起的主路径）。"""
+        """旧版界面的前台 UIA 附件路径。"""
+        if WxParam.BACKGROUND_SEND:
+            return False
         if not self.copy_files_to_clipboard([path]):
             return False
         time.sleep(0.3)
