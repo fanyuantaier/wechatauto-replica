@@ -1332,7 +1332,10 @@ class WeChat(Chat, Listener):
         """确保 UIA 树被热激活并返回主窗口封装，失败返回 None。"""
         from wechatauto.logger import wxlog as _wxlog
         if self._moment_api is not None:
-            return self._moment_api
+            if (self._moment_api.HWND == self._gui.main_hwnd
+                    and self._moment_api.pid == self._gui.pid):
+                return self._moment_api
+            self._moment_api = None
         try:
             uia_eng = self._gui._get_uia()
             if uia_eng is None:
@@ -1439,11 +1442,9 @@ class WeChat(Chat, Listener):
                 # 页面切换会重排控件树：每次探测都重新锚定根节点，
                 # 复用导航前的旧引用会撞 COMError 被 _find_descendant 吞掉而假报「没有时间线」。
                 fresh = _uia.ControlFromHandle(hwnd) or root
-                tl = _find_descendant(fresh, lambda c: getattr(c, 'ClassName', '') == 'mmui::TimeLineListView', max_depth=30)
-                if tl is not None:
-                    return True
-                sc = _find_descendant(fresh, lambda c: getattr(c, 'ClassName', '') == 'mmui::SNSContentView', max_depth=30)
-                return sc is not None
+                from wechatauto.uia_driver import _find_timeline
+                return (fresh.NativeWindowHandle == hwnd and fresh.ProcessId == mw.pid
+                        and _find_timeline(fresh) is not None)
             except Exception as exc:
                 wxlog.debug(f'朋友圈控件探测失败：{exc!r}')
                 return False

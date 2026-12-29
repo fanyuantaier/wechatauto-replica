@@ -964,6 +964,55 @@ class DispatchTests(unittest.TestCase):
 
 
 class MomentBindingTests(unittest.TestCase):
+    def test_deep_timeline_matches_leaf_id_only_when_unique_and_visible(self):
+        from wechatauto.moment import MomentList
+        timeline = Node(71, kind='ListControl', aid='page.sns_list', cls='mmui::XTableView')
+        parent = SimpleNamespace(root=object(), control=timeline)
+        for i in range(33):
+            parent.control = Node(i, children=[parent.control])
+        self.assertIs(MomentList(parent).control, timeline)
+        timeline.IsOffscreen = True
+        self.assertIsNone(MomentList(parent).control)
+        timeline.IsOffscreen = False
+        parent.control.children.append(Node(72, kind='ListControl', cls='mmui::TimeLineListView'))
+        self.assertIsNone(MomentList(parent).control)
+
+    def test_independent_moments_window_must_belong_to_current_account(self):
+        from wechatauto.moment import Moment
+        main = Node(1, cls='mmui::MainWindow')
+        main.ProcessId = 202
+        timeline = Node(3, kind='ListControl', cls='mmui::TimeLineListView')
+        window = Node(2, hwnd=23, cls='mmui::SNSWindow', children=[timeline])
+        window.ProcessId = timeline.ProcessId = 202
+        wx = SimpleNamespace(_gui=SimpleNamespace(main_hwnd=22, pid=202))
+        moment = Moment(wx)
+        with patch.object(moment, '_main_window_control', return_value=main), \
+                patch('wechatauto.utils.win32.GetAllWindows', return_value=[(23, 'QtWindow', '朋友圈')]), \
+                patch('win32gui.IsWindowVisible', return_value=True), \
+                patch.object(WeChatUIA, '_pid_from_hwnd', return_value=202), \
+                patch('wechatauto.uia.ControlFromHandle', return_value=window):
+            self.assertIs(moment._find_sns_window(timeout=.05), window)
+            window.ProcessId = 303
+            self.assertIsNone(moment._find_sns_window(timeout=.01))
+
+    def test_old_comment_button_hint_is_confined_to_the_timeline_container(self):
+        from wechatauto.moment import MomentList
+        button = Node(3, kind='ButtonControl', name='评论')
+        row = Node(2, kind='ListControl', children=[button])
+        parent = SimpleNamespace(root=object(), control=Node(1, cls='mmui::SNSWindow',
+                                                           children=[row]))
+        self.assertIs(MomentList(parent).control, row)
+        parent.control.ClassName = 'mmui::MainWindow'
+        self.assertIsNone(MomentList(parent).control)
+
+    def test_moment_wrapper_is_not_reused_after_account_change(self):
+        client = object.__new__(WeChat)
+        client._moment_api = SimpleNamespace(HWND=11, pid=101)
+        client._gui = SimpleNamespace(main_hwnd=22, pid=202, _get_uia=Mock(return_value=object()))
+        with patch('wechatauto.ui.main.WeChatMainWnd') as factory:
+            self.assertIs(client._ensure_moment_api(), factory.return_value)
+        factory.assert_called_once_with(hwnd=22)
+
     def test_moment_wrapper_uses_the_clients_bound_window(self):
         client = object.__new__(WeChat)
         client._moment_api = None

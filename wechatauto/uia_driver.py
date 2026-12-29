@@ -234,6 +234,35 @@ def _leaf_id(c):
     return (c.AutomationId or '').rsplit('.', 1)[-1]
 
 
+def _is_timeline(c):
+    return (c.ClassName in SNS_LIST_CLASSES or
+            (c.ControlTypeName == 'ListControl' and _leaf_id(c) in SNS_LIST_AIDS)) and not c.IsOffscreen
+
+
+def _find_timeline(root, *, deadline=None):
+    """同时用于朋友圈导航和读取，不展开时间线里的动态正文。"""
+    stats, hits, legacy = {}, [], []
+    sns_depth = None
+    if deadline is None:
+        deadline = time.monotonic() + 2
+    for c, depth in _walk_controls(root, deadline=deadline, stats=stats, max_nodes=2000,
+                                   prune=lambda c: c.ControlTypeName == 'ListControl'):
+        if sns_depth is not None and depth <= sns_depth:
+            sns_depth = None
+        if c.ClassName in ('mmui::SNSContentView', 'mmui::SNSWindow') and not c.IsOffscreen:
+            sns_depth = depth
+        if _is_timeline(c):
+            hits.append(c)
+        elif sns_depth is not None and c.ControlTypeName == 'ListControl' and not c.IsOffscreen:
+            # 旧版可能仅提供列表子级的评论按钮；不要在聊天记录或搜索列表里用该线索。
+            if ('Moment' in c.ClassName or 'moment' in _leaf_id(c).lower()
+                    or _find_by(c, lambda child: child.ControlTypeName == 'ButtonControl'
+                                and child.Name in ('评论', 'Comment'), 1, deadline=deadline)):
+                legacy.append(c)
+    matches = hits or legacy
+    return matches[0] if len(matches) == 1 and not stats['truncated'] else None
+
+
 def _layout(win, *, max_nodes=1500, timeout=3.0, diagnostic=False):
     """一次遍历配对聊天输入框和发送按钮。跳过消息/会话行，避免逐条读取正文。"""
     stats, hits, path = {}, {}, []
@@ -245,8 +274,8 @@ def _layout(win, *, max_nodes=1500, timeout=3.0, diagnostic=False):
         hits.setdefault(key, []).append((c, depth, panel))
 
     def prune(c):
-        return path[-1] in ('mmui::RecyclerListView', 'mmui::XTableView',
-                            'mmui::TimeLineListView')
+        return (path[-1] in ('mmui::RecyclerListView', 'mmui::XTableView', 'mmui::TimeLineListView')
+                or (diagnostic and c.ControlTypeName == 'ListControl' and _leaf_id(c) in SNS_LIST_AIDS))
 
     for c, depth in _walk_controls(win, deadline=time.monotonic()+timeout,
                                    max_nodes=max_nodes, stats=stats, prune=prune):
@@ -269,7 +298,7 @@ def _layout(win, *, max_nodes=1500, timeout=3.0, diagnostic=False):
                     record('main_window', c)
                 if cls == MAIN_TAB_BAR_CLS:
                     record('main_tabbar', c)
-                if cls in SNS_LIST_CLASSES or _leaf_id(c) in SNS_LIST_AIDS:
+                if _is_timeline(c):
                     record('sns_list', c)
                 if kind == 'ListControl' and _leaf_id(c) in SESSION_LIST_AIDS:
                     record('session_list', c)

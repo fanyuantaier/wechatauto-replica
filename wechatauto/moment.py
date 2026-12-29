@@ -477,52 +477,11 @@ class MomentList(BaseUISubWnd):
         self._items: Optional[List[MomentItem]] = None
 
     def _locate_list(self, parent: 'Moment') -> Optional[uia.Control]:
-        wxlog.debug('尝试定位朋友圈列表控件')
-        counter = [0]
-
-        def _walk(node, depth):
-            counter[0] += 1
-            if counter[0] > 20000 or depth > 30:
-                return None
-            try:
-                ctrl_type = node.ControlTypeName or ''
-                cls = (node.ClassName or '') or ''
-                aid = (node.AutomationId or '') or ''
-            except Exception:
-                return None
-            # 微信 4.x：时间线列表为 mmui::TimeLineListView（位于独立 SNSWindow 内）
-            if ctrl_type == 'ListControl' and ('TimeLineListView' in cls
-                                               or 'Moment' in cls
-                                               or 'moment' in aid.lower()):
-                wxlog.debug(f'找到朋友圈时间线列表控件：{cls}')
-                return node
-            try:
-                kids = node.GetChildren()
-            except Exception:
-                return None
-            # 朋友圈列表一般会包含"评论"按钮（作为列表的直接子元素）
-            if ctrl_type == 'ListControl':
-                for child in kids:
-                    try:
-                        if getattr(child, 'Name', '') == _lang(MOMENTS, '评论'):
-                            wxlog.debug('通过子元素匹配到朋友圈列表控件')
-                            return node
-                    except Exception:
-                        continue
-            for kid in kids:
-                found = _walk(kid, depth + 1)
-                if found is not None:
-                    return found
-            return None
-
+        from wechatauto.uia_driver import _find_timeline
         try:
-            root_control = parent.control  # mmui::SNSContentView / SNSWindow
+            return _find_timeline(parent.control)
         except Exception:
-            root_control = None
-        if root_control is None:
-            wxlog.debug('未能定位到朋友圈列表控件')
             return None
-        return _walk(root_control, 0)
 
     def exists(self, wait: float = 0) -> bool:  # type: ignore[override]
         if not self.control:
@@ -545,7 +504,12 @@ class MomentList(BaseUISubWnd):
             try:
                 if not self.control.Exists(1.0):
                     return self._items
-                children = self.control.GetChildren()
+                from wechatauto.uia_driver import _walk_controls
+                stats = {}
+                children = [c for c, d in _walk_controls(
+                    self.control, 1, deadline=time.monotonic()+2, stats=stats) if d]
+                if stats['truncated']:
+                    return self._items
             except Exception:
                 children = []
 
@@ -574,7 +538,7 @@ class Moment:
 
     @property
     def control(self) -> Optional[uia.Control]:
-        """朋友圈时间线所在的独立窗口控件（``mmui::SNSWindow``）。"""
+        """主窗口内的朋友圈列表或当前账号的独立朋友圈窗口。"""
         return self._api
 
     @property
@@ -587,40 +551,48 @@ class Moment:
             return None
 
     def _find_sns_window(self, timeout: float = 3.0) -> Optional[uia.Control]:
-        """定位朋友圈时间线所在窗口/容器控件。
+        """优先定位合并布局的列表，再查同进程独立的 SNSWindow。"""
+        import win32gui
+        from wechatauto.uia_driver import MAIN_CLASSES, WeChatUIA, _find_timeline
+        from wechatauto.utils.win32 import GetAllWindows
 
-        兼容两种布局：
-
-        - 旧版独立窗口：朋友圈时间线是顶层 ``mmui::SNSWindow``。
-        - 新版合并布局：朋友圈内容嵌入主窗口，成为主窗口子树里的
-          ``mmui::SNSContentView``（内有 ``mmui::TimeLineListView``）。
-
-        先按顶层窗口扫描，找不到再回退从主窗口子树 BFS 定位
-        ``SNSContentView``，保证两种布局都能把时间线容器交还给
-        :class:`MomentList` 复用后续逻辑。
-        """
-        t0 = time.time()
-        pid = None
-        try:
-            mw_hwnd = self._wx._gui.main_hwnd
-            if mw_hwnd:
-                import ctypes
-                _pid = ctypes.c_ulong()
-                ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(mw_hwnd), ctypes.byref(_pid))
-                pid = int(_pid.value or 0) or None
-        except Exception:
-            pid = None
-        while time.time() - t0 < timeout:
-            # 合并布局：直接从主窗口子树 BFS 定位 SNSContentView / TimeLineListView
-            ctl = self._main_window_control()
-            if ctl is not None:
-                sc = self._bfs_control(ctl, 'SNSContentView', max_nodes=20000, max_depth=30)
-                if sc is not None:
-                    return sc
-                tl = self._bfs_control(ctl, 'TimeLineListView', max_nodes=20000, max_depth=30)
-                if tl is not None:
-                    return tl
-            time.sleep(0.3)
+        pid = self._wechat_pid()
+        hwnd = self._wx._gui.main_hwnd
+        if not pid or not hwnd:
+            return None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if WeChatUIA._pid_from_hwnd(hwnd) != pid:
+                return None
+            try:
+                main = self._main_window_control()
+                if (main is None or main.NativeWindowHandle != hwnd
+                        or main.ProcessId != pid or main.ClassName not in MAIN_CLASSES):
+                    return None
+                timeline = _find_timeline(main, deadline=deadline)
+                if timeline is not None and timeline.ProcessId == pid:
+                    return timeline
+                windows = GetAllWindows()
+            except Exception:
+                return None
+            matches = []
+            for h, cls, _ in windows:
+                if time.monotonic() >= deadline:
+                    return None
+                if (h == hwnd or not cls.startswith('Qt') or not win32gui.IsWindowVisible(h)
+                        or WeChatUIA._pid_from_hwnd(h) != pid):
+                    continue
+                try:
+                    root = uia.ControlFromHandle(h)
+                    if (root is not None and root.NativeWindowHandle == h and root.ProcessId == pid
+                            and root.ClassName == 'mmui::SNSWindow' and not root.IsOffscreen
+                            and _find_timeline(root, deadline=deadline) is not None):
+                        matches.append(root)
+                except Exception:
+                    continue
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+            time.sleep(max(0, min(.2, deadline - time.monotonic())))
         return None
 
     def _main_window_control(self) -> Optional[uia.Control]:
@@ -637,50 +609,22 @@ class Moment:
         except Exception:
             return None
 
-    @staticmethod
-    def _bfs_control(root: 'uia.Control', class_name: str,
-                     max_nodes: int = 2000, max_depth: int = 20) -> Optional['uia.Control']:
-        """在控件子树里查找 ``class_name``（包含匹配）的控件。
-
-        uiautomation 的包装对象每次 ``GetChildren()`` 返回新引用，不易用
-        ``id()`` 去重，且子控件需从父节点即时取得才能可靠展开；这里用朴素
-        递归深度优先遍历（与探针已验证一致的行为），以 ``max_nodes`` 限制
-        总访问量、``max_depth`` 限制深度，避免爬满整棵微信控件树。
-        """
-        counter = [0]
-
-        def _walk(node, depth):
-            counter[0] += 1
-            if counter[0] > max_nodes or depth > max_depth:
-                return None
-            try:
-                cls = getattr(node, 'ClassName', '') or ''
-            except Exception:
-                cls = ''
-            if class_name in cls:
-                return node
-            try:
-                children = node.GetChildren()
-            except Exception:
-                children = []
-            for ch in children:
-                hit = _walk(ch, depth + 1)
-                if hit is not None:
-                    return hit
-            return None
-
-        return _walk(root, 0)
-
     def _ensure_list(self) -> Optional[MomentList]:
         if self._list and self._list.exists(0):
-            return self._list
+            try:
+                if (self._list.control.ProcessId == self._wechat_pid()
+                        and not self._list.control.IsOffscreen):
+                    return self._list
+            except Exception:
+                pass
+        self._list = self._api = None
 
         try:
             self._wx.SwitchToMoments()
         except Exception:
             wxlog.debug('切换到朋友圈页面失败，继续尝试定位已打开的时间线')
 
-        # 时间线在独立的 mmui::SNSWindow 顶层窗口中，等待其出现
+        # 页签切换可能重建控件，需要按当前账号重新定位。
         win = self._find_sns_window()
         if win is None:
             wxlog.debug('未找到朋友圈窗口（mmui::SNSWindow）')
