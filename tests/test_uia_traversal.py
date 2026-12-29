@@ -217,6 +217,42 @@ class ChatTree(unittest.TestCase):
 
 
 class ChatLayoutTests(ChatTree):
+    def test_call_requires_one_bound_button_and_the_requested_menu(self):
+        call = Node(48, aid='page.title.voip_button', kind='ButtonControl')
+        self.page.children.append(call)
+        self.main.ProcessId = call.ProcessId = 202
+        item = Node(49, name='视频通话', aid='XMenuItem', kind='MenuItemControl')
+        item.ProcessId = 202
+        self.u._pid_from_hwnd = Mock(return_value=202)
+        self.u._uia_click_menu_item = Mock(return_value=True)
+        self.u._click_ctrl = Mock(return_value=True)
+        self.u._uia_find_menu_item = Mock(side_effect=lambda name:
+            item if name == item.Name and self.u._click_ctrl.called else None)
+        with patch('wechatauto.uia_driver.win32gui') as windows, patch('time.sleep'), \
+                patch('wechatauto.rhythm.gate'), patch('wechatauto.rhythm.nap'):
+            windows.GetForegroundWindow.return_value = 22
+            self.assertTrue(self.u.voice_call(self.edit.Name, video=True))
+            self.u._click_ctrl.assert_called_once_with(call)
+            self.u._uia_click_menu_item.assert_called_once_with(item)
+            self.u._click_ctrl.reset_mock()
+            duplicate = Node(50, aid='other.voip_button', kind='ButtonControl')
+            duplicate.ProcessId = 202
+            self.page.children.append(duplicate)
+            self.assertFalse(self.u.voice_call(self.edit.Name))
+            self.u._click_ctrl.assert_not_called()
+            self.page.children.pop()
+            windows.GetForegroundWindow.return_value = 11
+            self.assertFalse(self.u.voice_call(self.edit.Name))
+            self.u._click_ctrl.assert_not_called()
+
+    def test_fuzzy_contact_search_cannot_expand_to_an_unrelated_name(self):
+        with patch('wechatauto.db.WeChatDB') as db:
+            db.return_value.search_contact.return_value = [
+                dict(username='someone_else', nick_name='不应打开', remark='目标的同学'),
+                dict(username='目标', nick_name='同事', remark='工作联系')]
+            self.assertEqual(self.u._resolve_search_keyword('目标'), ['目标', '工作联系', '同事'])
+            self.assertEqual(self.u._resolve_search_keyword('同'), ['同'])
+
     def test_deep_dump_diagnostics_and_node_budget(self):
         out = io.StringIO()
         with patch('sys.stdout', out):
@@ -373,12 +409,7 @@ class BackgroundTests(ChatTree):
 
     def test_foreground_file_requires_one_new_owned_menu_and_one_object(self):
         from wechatauto._uia_send import send
-        self.windows.GetForegroundWindow.return_value = 22
-        self.u._pid_from_hwnd = lambda h: 202 if h in (22, 23) else 101
-        item = Node(29, aid='menu.XMenuItem', kind='MenuItemControl', name='粘贴', hwnd=23)
-        item.ProcessId, item.BoundingRectangle = 202, self.edit.BoundingRectangle
-        menu = Node(28, cls='mmui::XMenu', hwnd=23, children=[item])
-        self.u._owned_menus = Mock(return_value=[])
+        menu = self.foreground_menu('粘贴')
         def post(hwnd, msg, key, coords):
             if msg == 0x205:
                 self.u._owned_menus.return_value = [menu]
@@ -429,6 +460,12 @@ class BackgroundTests(ChatTree):
                 self.assertFalse(result)
                 self.assertIn('前台', result['message'])
         self.gui._get_uia.assert_not_called()
+        self.u._right_click_latest_row = Mock(return_value=None)
+        with patch('wechatauto.rhythm.nap'):
+            for action in (self.u.voice_call, self.u.poke, self.u.recall_last_message):
+                self.assertFalse(action())
+        self.u.ensure_window.assert_not_called()
+        self.u._right_click_latest_row.assert_not_called()
 
     def test_foreground_rechecks_who_after_ensuring_the_window(self):
         WxParam.BACKGROUND_SEND = False
@@ -442,6 +479,94 @@ class BackgroundTests(ChatTree):
         self.assertFalse(self.u.send_text_to('测试', wanted))
         self.assertEqual(self.writes, [])
         self.assertEqual(self.clicks, [])
+
+    def foreground_menu(self, label):
+        self.windows.GetForegroundWindow.return_value = 22
+        self.u._pid_from_hwnd = lambda h: 202 if h in (22, 23, 24) else 101
+        item = Node(29, aid='menu.XMenuItem', kind='MenuItemControl', name=label, hwnd=23)
+        item.ProcessId, item.BoundingRectangle = 202, self.edit.BoundingRectangle
+        menu = Node(28, cls='mmui::XMenu', hwnd=23, children=[item])
+        self.u._owned_menus = Mock(return_value=[])
+        return menu
+
+    def test_mention_popup_preserves_native_token_when_appending_text(self):
+        from wechatauto._uia_send import send
+        menu = self.foreground_menu('粘贴')
+        self.edit.HasKeyboardFocus = True
+        row = Node(31, name='成员', kind='ListItemControl', hwnd=24)
+        row.ProcessId, row.BoundingRectangle = 202, self.edit.BoundingRectangle
+        pop = Node(30, cls='mmui::XPopover', aid='main.MentionPopover', hwnd=24,
+                   children=[row])
+        pop.ProcessId = 202
+        self.u._anchor = Mock(return_value=pop)
+        def post(hwnd, msg, key, coords):
+            if msg == 0x102 and key == ord('@'):
+                self.u._search_popup_hwnds.return_value = [24]
+                self.write(self.value.Value + '@')
+            elif hwnd == 24 and msg == 0x202:
+                self.u._search_popup_hwnds.return_value = []
+                self.write('@成员\u2005')
+            elif msg == 0x205:
+                self.u._owned_menus.return_value = [menu]
+            elif hwnd == 23 and msg == 0x202:
+                self.u._owned_menus.return_value = []
+                self.write(self.value.Value + '答复🐋')
+            elif msg == 0x202 and self.button.IsEnabled:
+                self.post(hwnd, msg, key, coords)
+        self.windows.PostMessage.side_effect = post
+        with patch('wechatauto._uia_send.text_drop') as drop:
+            self.assertTrue(send(self.u, self.title.Name, text='答复🐋', members=['成员']),
+                            self.u._send_error)
+            drop.assert_called_once_with('答复🐋')
+        self.assertEqual(self.writes, ['@', '@成员\u2005', '@成员\u2005答复🐋'])
+        self.assertEqual(self.clicks, [22])
+
+    def test_mention_rejects_partial_and_duplicate_names(self):
+        from wechatauto._uia_send import _mention_row, SendError
+        for names in (['成员甲'], ['成员', '成员'], ['成员乙', '其他']):
+            pop = Node(2, children=[Node(i+7, name=n, kind='ListItemControl')
+                                    for i, n in enumerate(names)])
+            with self.assertRaises(SendError):
+                _mention_row(pop, '成员')
+
+    def test_rich_message_entry_points_keep_ambiguous_results_out_of_ocr(self):
+        self.gui._get_uia = Mock(return_value=self.u)
+        with patch('wechatauto.uia_driver.WeChatUIA', WeChatUIA), \
+                patch.object(WxParam, 'BACKGROUND_SEND', False), \
+                patch('wechatauto._uia_send.send', return_value=False) as send:
+            self.u._send_error, self.u._send_attempted = '目标不唯一', False
+            result = self.gui.at_member(['甲', '乙', '甲'], '文本', self.title.Name)
+            self.assertFalse(result)
+            self.assertEqual(send.call_args.kwargs['members'], ['甲', '乙'])
+            self.assertFalse(self.gui.reply_msg('正文', self.title.Name, target_text='目标'))
+            self.assertEqual(send.call_args.kwargs['quote'], '目标')
+            self.assertFalse(self.gui.quote_msg('正文'))
+            self.assertEqual(send.call_args.kwargs['quote'], '')
+            self.assertEqual(send.call_count, 3)
+        self.gui.ensure_visible.assert_not_called()
+
+    def test_quote_requires_one_visible_message_and_an_owned_quote_action(self):
+        from wechatauto._uia_send import send
+        menu = self.foreground_menu('引用')
+        for index in range(2):
+            row = Node(40+index, cls='mmui::ChatTextItemView', name='目标内容')
+            row.ProcessId, row.BoundingRectangle = 202, self.edit.BoundingRectangle
+            self.messages.children.append(row)
+        self.u._row_content_point = Mock(return_value=(80, 65))
+        self.assertFalse(send(self.u, self.title.Name, text='回复', quote='目标'))
+        self.assertFalse(self.writes)
+        self.windows.PostMessage.assert_not_called()
+        self.messages.children.pop()
+        def post(hwnd, msg, key, coords):
+            if msg == 0x205:
+                self.u._owned_menus.return_value = [menu]
+            elif hwnd == 23 and msg == 0x202:
+                self.u._owned_menus.return_value = []
+            else:
+                self.post(hwnd, msg, key, coords)
+        self.windows.PostMessage.side_effect = post
+        self.assertTrue(send(self.u, self.title.Name, text='回复', quote='目标'), self.u._send_error)
+        self.assertEqual((self.writes, self.clicks), (['回复'], [22]))
 
     def test_existing_draft_missing_readback_or_wrong_title_prevents_any_write(self):
         for value in ('用户草稿', '\ufffc', ' ', None):
@@ -562,6 +687,13 @@ class ClipboardTests(unittest.TestCase):
         self.cb.SetClipboardData.assert_called_with(self.drop.wc.CF_UNICODETEXT, 43)
         self.lib.GlobalFree.assert_not_called()
         self.gui.DestroyWindow.assert_called_once_with(22)
+
+    def test_mention_body_round_trips_as_unicode(self):
+        self.cb.GetClipboardData.return_value = '正文🐋'
+        with self.drop.text_drop('正文🐋') as verify:
+            verify()
+        self.cb.SetClipboardData.assert_any_call(self.drop.wc.CF_UNICODETEXT, '正文🐋')
+        self.cb.SetClipboardData.assert_called_with(self.drop.wc.CF_UNICODETEXT, 43)
 
     def test_new_user_copy_is_never_overwritten(self):
         with self.drop.file_drop(__file__) as verify:

@@ -10,9 +10,9 @@ import win32con as wc
 import win32gui as gui
 
 from . import rhythm
-from ._file_drop import ClipboardError, file_drop
+from ._file_drop import ClipboardError, file_drop, text_drop
 from .uia_driver import (CHAT_WINDOW_CLASSES, MAIN_CLASSES, _clean_chat_name,
-                         _control_key, _layout)
+                         _control_key, _layout, _leaf_id, _walk_controls)
 
 
 WAIT_READY = 3.0
@@ -101,7 +101,7 @@ class _Window:
             gui.PostMessage(self.hwnd, wc.WM_SETFOCUS, 0, 0)
             time.sleep(.1)
 
-    def click(self, control, *, popup=None, right=False):
+    def click(self, control, *, popup=None, right=False, point=None):
         self.check()
         h = popup or self.hwnd
         if (self.uia._pid_from_hwnd(h) != self.pid or control.ProcessId != self.pid
@@ -109,7 +109,10 @@ class _Window:
                 or (popup and (not gui.IsWindowVisible(h) or gui.GetWindow(h, wc.GW_OWNER) != self.hwnd))):
             raise SendError('控件不可用或窗口归属已变化')
         r = control.BoundingRectangle
-        x, y = gui.ScreenToClient(h, ((r.left+r.right)//2, (r.top+r.bottom)//2))
+        pos = point or ((r.left+r.right)//2, (r.top+r.bottom)//2)
+        if not (r.left <= pos[0] < r.right and r.top <= pos[1] < r.bottom):
+            raise SendError('点击位置已经离开目标控件')
+        x, y = gui.ScreenToClient(h, pos)
         _, _, width, height = gui.GetClientRect(h)
         if not (r.right > r.left and r.bottom > r.top and 0 <= x < width and 0 <= y < height):
             raise SendError('控件已超出目标窗口')
@@ -182,6 +185,18 @@ def _value(edit):
     return None
 
 
+def _mention_row(popup, name):
+    """只在 @ 专用浮层里精确匹配，不把唯一的模糊结果当成目标。"""
+    stats, matches = {}, []
+    for c, _ in _walk_controls(popup, deadline=time.monotonic()+1, stats=stats):
+        if (c.ControlTypeName == 'ListItemControl' and not c.IsOffscreen
+                and (c.Name or '').split('\n', 1)[0].strip() == name):
+            matches.append(c)
+    if stats['truncated'] or len(matches) != 1:
+        raise SendError('未找到唯一可见的群成员，未发送')
+    return matches[0]
+
+
 class _Composer:
     def __init__(self, window, target):
         self.window = window
@@ -189,6 +204,7 @@ class _Composer:
         self.identity = None
         self.written = False
         self.pasted = False
+        self.prefix = ''
 
     def controls(self):
         w = self.window
@@ -225,73 +241,163 @@ class _Composer:
         edit, button = self.controls()
         return _value(edit) == '' and not button.IsEnabled
 
-    def _paste_file(self, path):
-        """只点击本次右键产生的所属菜单；粘贴仅一次，等附件对象实际出现。"""
+    def _check_draft(self, expected):
+        edit, _ = self.controls()
+        if _value(edit) != expected:
+            raise SendError('编辑框内容已变化，停止操作')
+        return edit
+
+    def _menu_action(self, control, label, check, *, point=None):
+        """菜单必须由本次右击产生，且始终属于原来的窗口。"""
         w = self.window
-        u = w.uia
 
         def menu():
-            menus = u._owned_menus()
+            menus = w.uia._owned_menus()
             if len(menus) > 1:
-                raise SendError('输入框菜单不唯一')
+                raise SendError('操作菜单不唯一')
             return menus[0] if menus else None
 
         if menu() is not None:
-            raise SendError('已有菜单打开，未粘贴附件')
-        original = os.stat(path)
-        with file_drop(path) as verify:
-            w.focus()
-            w.click(self.empty(), right=True)
-            root = _wait(menu, 1.5, '未检测到粘贴菜单')
-            h = root.NativeWindowHandle
-            try:
-                w.check()
-                time.sleep(.12)
-                self.empty()
-                current = menu()
-                if current is None or current.NativeWindowHandle != h:
-                    raise SendError('粘贴菜单已变化')
-                item = u._menu_item(current, '粘贴')
-                current_file = os.stat(path)
-                if (item is None or item.ControlTypeName != 'MenuItemControl'
-                        or not os.path.samestat(original, current_file)
-                        or current_file.st_mtime_ns != original.st_mtime_ns
-                        or current_file.st_size != original.st_size):
-                    raise SendError('粘贴项或文件不可用')
+            raise SendError('已有菜单打开，停止操作')
+        w.click(control, right=True, point=point)
+        root = _wait(menu, 1.5, '未检测到所属菜单')
+        h = root.NativeWindowHandle
+        try:
+            w.check()
+            time.sleep(.12)
+            current = menu()
+            if current is None or current.NativeWindowHandle != h:
+                raise SendError('操作菜单已变化')
+            item = w.uia._menu_item(current, label)
+            if item is None or item.ControlTypeName != 'MenuItemControl':
+                raise SendError('没有唯一可用的菜单项')
+            check()
+            w.click(item, popup=h)
+            _wait(lambda: menu() is None, WAIT_READY, '未确认操作菜单关闭')
+        finally:
+            current = menu()
+            if current is not None and current.NativeWindowHandle == h:
+                w.escape(h)
+
+    def _paste(self, expected, *, path=None, text=None):
+        if self.window.uia._owned_menus():
+            raise SendError('已有菜单打开，未修改剪贴板')
+        original = os.stat(path) if path else None
+        with (file_drop(path) if path else text_drop(text)) as verify:
+            def check():
+                self._check_draft(self.prefix)
+                if path:
+                    current = os.stat(path)
+                    if (not os.path.samestat(original, current)
+                            or current.st_mtime_ns != original.st_mtime_ns
+                            or current.st_size != original.st_size):
+                        raise SendError('文件已变化，未粘贴')
                 verify()
-                w.click(item, popup=h)
-                _wait(lambda: menu() is None and _value(self.controls()[0]) == '\ufffc',
-                      WAIT_READY, '未确认唯一附件草稿')
-                verify()
-                self.pasted = True
-            finally:
-                current = menu()
-                if current is not None and current.NativeWindowHandle == h:
-                    w.escape(h)
+
+            self.window.focus()
+            self._menu_action(self._check_draft(self.prefix), '粘贴', check)
+            _wait(lambda: _value(self.controls()[0]) == expected,
+                  WAIT_READY, '未确认完整粘贴内容')
+            verify()
+            self.pasted = True
+
+    def _mention_popup(self):
+        w = self.window
+        w.check()
+        roots = [(w.hwnd, w.uia._win)]
+        for h in w.uia._search_popup_hwnds(w.hwnd, w.pid):
+            if w.uia._pid_from_hwnd(h) == w.pid and gui.GetWindow(h, wc.GW_OWNER) == w.hwnd:
+                roots.append((h, w.uia._anchor(h)))
+        found = {}
+        for h, root in roots:
+            stats = {}
+            for c, _ in _walk_controls(root, deadline=time.monotonic()+1, stats=stats,
+                                       prune=lambda c: c.ControlTypeName == 'ListControl'):
+                if (c.ClassName == 'mmui::XPopover' and _leaf_id(c) == 'MentionPopover'
+                        and c.ProcessId == w.pid and not c.IsOffscreen):
+                    found[_control_key(c)] = (h, c)
+            if stats['truncated'] or len(found) > 1:
+                raise SendError('无法确认唯一的群成员浮层')
+        return next(iter(found.values()), None)
+
+    def _mention(self, member):
+        w = self.window
+        if self._mention_popup():
+            raise SendError('已有群成员浮层打开')
+        edit = self._check_draft(self.prefix)
+        if not edit.HasKeyboardFocus:
+            w.click(edit)
+        _wait(lambda: self._check_draft(self.prefix).HasKeyboardFocus,
+              1, '群聊编辑框未获得焦点')
+        previous = self.prefix
+        self.prefix += '@'
+        w.last_click = win32api.GetLastInputInfo()
+        gui.PostMessage(w.hwnd, wc.WM_CHAR, ord('@'), 1)
+        h, pop = _wait(self._mention_popup, 1.5, '群成员浮层未出现')
+        try:
+            row = _mention_row(pop, member)
+            self._check_draft(self.prefix)
+            w.click(row, popup=h if h != w.hwnd else None)
+            _wait(lambda: self._mention_popup() is None, 1.5, '未确认选择群成员')
+        finally:
+            current = self._mention_popup()
+            if current and current[0] == h and _control_key(current[1]) == _control_key(pop):
+                w.escape(h)
+
+        def token():
+            value = _value(self.controls()[0])
+            if value and value.startswith(previous):
+                tail = value[len(previous):].rstrip()
+                if tail in ('@' + member, '\ufffc'):
+                    return value
+
+        self.prefix = _wait(token, 1.5, '未确认成员标记，未发送')
+
+    def _quote(self, target):
+        uia = self.window.uia
+        row = uia._message_row(target)
+        if row is None:
+            raise SendError('未找到唯一可见的引用目标')
+        point = uia._row_content_point(row.BoundingRectangle)
+        if point is None:
+            raise SendError('未定位引用气泡')
+        self._menu_action(row, '引用', self.empty, point=point)
+        self.empty()
 
     def _restore(self, expected):
         # U+FFFC 不携带文件身份，只有从本次粘贴到回滚都无用户输入时才可撤回。
         for _ in range(2):
             time.sleep(.08)
             edit, _ = self.controls()
-            if _value(edit) != expected or (self.pasted and (
+            if _value(edit) != expected or ((self.pasted or self.prefix) and (
                     self.window.last_click != win32api.GetLastInputInfo()
                     or self.window.uia._send_attempted)):
                 return
         edit.GetLegacyIAccessiblePattern().SetValue('')
         _wait(self._cleared, WAIT_CLEAR, '未确认清空本次文字草稿')
 
-    def submit(self, text=None, path=None):
+    def submit(self, text=None, path=None, members=(), quote=None):
         w = self.window
         expected = '\ufffc' if path else (text or '').replace('\r\n', '\n')
-        if not path and (not expected.strip() or '\x00' in expected or '\ufffc' in expected):
+        if not path and ((not members and not expected.strip())
+                         or '\x00' in expected or '\ufffc' in expected):
             raise SendError('正文为空或含不可直接输入的对象')
         self.empty()
         rhythm.gate('send-file' if path else 'send')
         try:
             if path:
-                self._paste_file(path)
+                self._paste(expected, path=path)
+            elif members:
+                for member in members:
+                    self._mention(member)
+                body = expected
+                expected = self.prefix + body
+                if body:
+                    # 全选或 SetValue 会抹掉群成员标记，只允许在已确认的标记后追加。
+                    self._paste(expected, text=body)
             else:
+                if quote is not None:
+                    self._quote(quote)
                 edit = self.empty()
                 self.written = True
                 # ValuePattern.SetValue 会置前微信，Legacy 整段写入能保留代理对。
@@ -306,8 +412,8 @@ class _Composer:
             _wait(self._cleared, WAIT_CLEAR, '已提交但未确认清空，为避免重复不再重试')
             return True
         except BaseException:
-            if self.written or self.pasted:
-                self._restore(expected)
+            if self.written or self.pasted or self.prefix:
+                self._restore(self.prefix if self.prefix and not self.pasted else expected)
             raise
 
 
@@ -325,7 +431,8 @@ def background_ready(uia, who):
         return False
 
 
-def send(uia, who, *, text=None, path=None, background=False, before_send=None):
+def send(uia, who, *, text=None, path=None, members=(), quote=None,
+         background=False, before_send=None):
     """返回 None 仅表示旧版缺少新版发送区，且尚未对输入框做过任何操作。"""
     uia._send_attempted = False
     uia._send_error = ''
@@ -339,9 +446,9 @@ def send(uia, who, *, text=None, path=None, background=False, before_send=None):
                 return None
             if gui.GetForegroundWindow() != win.NativeWindowHandle and not uia.ensure_window():
                 raise SendError('无法确认前台微信窗口')
-        elif path is not None:
+        elif path is not None or members or quote is not None:
             # 4.2.2.13 处理附件本身即可主动置前，检测到置前再拦截已无法保护用户输入。
-            raise SendError('后台模式不粘贴附件：微信可能主动置前，请在前台模式发送')
+            raise SendError('后台模式仅支持文字，附件和菜单操作请切换前台模式')
         if path is not None and not os.path.isfile(path):
             raise SendError('本地文件不存在')
         with _lock:
@@ -350,7 +457,7 @@ def send(uia, who, *, text=None, path=None, background=False, before_send=None):
                 target = w.select(who)
                 if before_send is not None:
                     before_send(target)
-                return _Composer(w, target).submit(text, path)
+                return _Composer(w, target).submit(text, path, members, quote)
     except (SendError, ClipboardError) as exc:
         uia._send_error = str(exc)
     except Exception as exc:

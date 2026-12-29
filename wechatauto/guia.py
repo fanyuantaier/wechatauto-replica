@@ -52,7 +52,7 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from PIL import Image
 
@@ -378,17 +378,18 @@ class WinInput:
         """以 SendInput Unicode 方式键入文本（绕开键盘布局/大小写问题）。"""
         u = self._user32
         for ch in text:
-            down = INPUT()
-            down.type = 1
-            down.u.ki.wScan = ord(ch)
-            down.u.ki.dwFlags = KEYEVENTF_UNICODE
-            up = INPUT()
-            up.type = 1
-            up.u.ki.wScan = ord(ch)
-            up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-            u.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
-            rhythm.key_hold()
-            u.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
+            # wScan 是一个 WORD，直接写 ord 会截断 emoji 和扩展汉字。
+            units = memoryview(ch.encode('utf-16-le')).cast('H')
+            for unit in units:
+                key = INPUT()
+                key.type = 1
+                key.u.ki.wScan = unit
+                key.u.ki.dwFlags = KEYEVENTF_UNICODE
+                u.SendInput(1, ctypes.byref(key), ctypes.sizeof(INPUT))
+                if len(units) == 1:
+                    rhythm.key_hold()
+                key.u.ki.dwFlags |= KEYEVENTF_KEYUP
+                u.SendInput(1, ctypes.byref(key), ctypes.sizeof(INPUT))
             rhythm.type_gap()
 
     def type_pinyin(self, pinyin: str):
@@ -2097,7 +2098,7 @@ class WeChatGUI:
             return True
         if not ok:
             wxlog.warning(
-                f'回车前内容与待发文本不符（相似度 {score:.2f}），不发送；读回={got!r}')
+                f'回车前内容与待发文本不符（相似度 {score:.2f}），不发送；读回长度={len(got or "")}')
             return False
         return True
 
@@ -2126,7 +2127,8 @@ class WeChatGUI:
                 return True
         return False
 
-    def _send_by_panel(self, who, verify, *, text=None, path=None, uia=None):
+    def _send_by_panel(self, who, verify, *, text=None, path=None, uia=None,
+                       members=(), quote=None):
         """显式后台模式不经过会置前窗口的 _get_uia/ensure_visible。"""
         from .uia_driver import WeChatUIA
         from ._uia_send import send
@@ -2145,18 +2147,25 @@ class WeChatGUI:
             nonlocal mark
             mark = self._send_watermark(who or target)
 
-        sent = send(uia, who, text=text, path=path, background=background,
+        sent = send(uia, who, text=text, path=path, members=members, quote=quote, background=background,
                     before_send=before_send if verify else None)
         if sent is None:
             return None
         self._send_attempted = uia._send_attempted
         data = {'path': path} if path else {'content': text}
+        if members:
+            data['member'] = members[0] if len(members) == 1 else members
         if not sent:
             return WxResponse.failure(uia._send_error, data=data)
         if verify:
-            landed = mark is not None and (
-                self._verify_attachment_sent(path, who, mark) if path
-                else self._wait_landed(text, who, mark))
+            landed = False
+            if mark is not None:
+                if path:
+                    landed = self._verify_attachment_sent(path, who, mark)
+                elif members or quote is not None:
+                    landed = self._wait_landed(text or '@' + members[0], who, mark, mode='contains')
+                else:
+                    landed = self._wait_landed(text, who, mark)
             if not landed:
                 return WxResponse.failure('消息已提交，但数据库未确认，不再自动重试', data=data)
         return WxResponse.success('消息已发送并确认' if verify else '消息已提交，输入框已清空',
@@ -2803,6 +2812,12 @@ class WeChatGUI:
         """
         if WxParam.BACKGROUND_SEND:
             return WxResponse.failure('后台模式不打开引用菜单，请在前台模式发送')
+        if not text or not text.strip() or (target_text and not target_text.strip()):
+            return WxResponse.failure('引用正文和指定的原文不能是空白')
+        response = self._send_by_panel(who, verify, text=text, quote=target_text or '',
+                                       uia=self._get_uia())
+        if response is not None:
+            return response
         # 引用消息落库的正文里还包着被引用那条，只能包含匹配；水位见 _send_watermark。
         mark = self._send_watermark(who) if verify else None
         if not self.ensure_visible():
@@ -2883,14 +2898,21 @@ class WeChatGUI:
     # ------------------------------------------------------------------
     # 艾特成员（群聊）
     # ------------------------------------------------------------------
-    def at_member(self, member: str, text: str, who: Optional[str] = None,
+    def at_member(self, member: Union[str, List[str]], text: str, who: Optional[str] = None,
                   verify: bool = False) -> WxResponse:
-        """在群聊中 @ 成员后追加发送 text。
-
-        流程：输入框键入 '@' → OCR 成员选择弹层定位成员 → 点击 → 输入正文 → 发送。
-        """
+        """在群聊中依次选择唯一可见成员，保留原生 @ 标记并追加正文。"""
         if WxParam.BACKGROUND_SEND:
             return WxResponse.failure('后台模式不打开群成员菜单，请在前台模式发送')
+        names = member if isinstance(member, (list, tuple)) else [member]
+        if not names or any(not isinstance(n, str) or not n.strip() for n in names):
+            return WxResponse.failure('群成员名不能为空')
+        names = list(dict.fromkeys(n.strip() for n in names))
+        response = self._send_by_panel(who, verify, text=text, members=names, uia=self._get_uia())
+        if response is not None:
+            return response
+        if len(names) != 1:
+            return WxResponse.failure('多人 @ 需要可用的群聊输入面板')
+        member = names[0]
         # @ 消息落库正文带有「@昵称」包装，只能包含匹配；水位见 _send_watermark。
         mark = self._send_watermark(who) if verify else None
         if not self.ensure_visible():
@@ -2907,17 +2929,26 @@ class WeChatGUI:
         popup = (self.right_pane_left, max(80, (box[1] if box else int(self.render_h * 0.49)) - 500),
                  self.render_w, (box[1] if box else int(self.render_h * 0.77)))
         items = self.ocr(popup)
-        target = None
-        for t, x, yy, w, h in items:
-            if member in t or t.startswith(member):
-                target = rhythm.point((x, yy, x + w, yy + h))
-                break
-        if not target:
-            return WxResponse.failure(f'未在成员列表中找到：{member}')
+        matches = [(x, y, x + w, y + h) for t, x, y, w, h in items if t.strip() == member]
+        if len(matches) != 1:
+            return WxResponse.failure('未唯一定位到群成员，未发送')
+        target = rhythm.point(matches[0])
         self.wx_click(self.origin_x + target[0], self.origin_y + target[1])
         time.sleep(0.6)
-        if text and not self.input_text(text):
-            return WxResponse.failure('输入消息正文失败')
+        if text:
+            # input_text 的全选粘贴会替换刚选中的成员。
+            from ._file_drop import text_drop
+            try:
+                with text_drop(text) as check:
+                    check()
+                    if self._input._user32.GetForegroundWindow() != self.main_hwnd:
+                        return WxResponse.failure('焦点已变化，未追加正文')
+                    self._input.key(VK_V, ctrl=True)
+                    time.sleep(.3)
+                    check()
+            except Exception:
+                return WxResponse.failure('未确认 @ 正文，未发送')
+        self._pending_text = '@' + member + ' ' + (text or '')
         if not self.click_send():
             return WxResponse.failure('@消息提交未确认，不再自动重试')
         if verify:

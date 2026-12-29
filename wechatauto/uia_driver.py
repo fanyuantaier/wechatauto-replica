@@ -1223,11 +1223,17 @@ class WeChatUIA:
         优先返回直接命中词（原样），再尝试 DB 映射：username 精确 → 昵称/备注/微信号。
         """
         candidates = [keyword]
+        if keyword == 'filehelper':
+            return ['文件传输助手', 'File Transfer']
+        if keyword in ('文件传输助手', 'File Transfer'):
+            return candidates
         try:
             from wechatauto.db import WeChatDB
             db = WeChatDB()
-            for hit in db.search_contact(keyword):
-                for k in (hit.get("remark"), hit.get("nick_name")):
+            # search_contact 按子串查找，不能把任意命中者的备注作为下一个发送目标。
+            exact = [h for h in db.search_contact(keyword) if h.get('username') == keyword]
+            if len(exact) == 1:
+                for k in (exact[0].get("remark"), exact[0].get("nick_name")):
                     if k and k not in candidates:
                         candidates.append(k)
         except Exception:
@@ -1392,6 +1398,7 @@ class WeChatUIA:
                 break
 
         if not results:
+            self._selection_blocked = True
             return False
 
         if section:
@@ -1403,10 +1410,13 @@ class WeChatUIA:
             return False
 
         chosen = results[0]
-        if (chosen['cell'].Name or '').split('\n', 1)[0].strip() != used_kw:
+        if ((chosen['cell'].Name or '').split('\n', 1)[0].strip() != used_kw
+                or (chosen['cell'].AutomationId or '') != chosen['aid']
+                or chosen['cell'].IsOffscreen):
             self._selection_blocked = True
             return False
         if not self._click_ctrl(chosen["cell"]):
+            self._selection_blocked = True
             return False
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -1462,53 +1472,52 @@ class WeChatUIA:
         return bool(who and who.strip() and self._send_text(text, who))
 
     def voice_call(self, who: Optional[str] = None, video: bool = False) -> bool:
-        """发起语音/视频通话（点击标题栏通话按钮 → 选择菜单项）。
+        """通话入口支持点分路径；弹出的语音/视频菜单必须属于原窗口。"""
+        if WxParam.BACKGROUND_SEND or not self.ensure_window():
+            return False
+        if who and self.current_chat() != who and not self.open_chat(who):
+            return False
+        win, chat = self._win, self.current_chat()
+        if not win or not chat or win.ClassName in HISTORY_WINDOW_CLASSES:
+            return False
+        hwnd, pid = int(win.NativeWindowHandle), win.ProcessId
+        name = '视频通话' if video else '语音通话'
 
-        微信 4.x 标题栏暴露 ``mmui::ChatVoIPView`` 下的 ``voip_button``
-        （aid=voip_button）。点击后弹出 ``mmui::XMenuView`` 菜单，含
-        「语音通话」「视频通话」两个 ``MenuItemControl``（aid=XMenuItem）；
-        需再点击目标菜单项才真正发起通话。video=True 时选「视频通话」，
-        否则选「语音通话」。
-        """
-        if not self.ensure_window():
-            return False
-        if who and not self.current_chat() == who:
-            if not self.open_chat(who):
-                return False
-        win = self._win
-        if win is None:
-            return False
-        # voip_button 控件树会动态重建，需重试定位
-        btn = None
-        for _ in range(6):
-            try:
-                btn = win.ButtonControl(AutomationId="voip_button")
-                if btn.Exists(0.6, 0.2):
-                    break
-            except Exception:
-                pass
-            time.sleep(0.5)
-        if not btn or not btn.Exists(0):
-            return False
-        rhythm.gate('call')
+        def bound():
+            return (self._pid_from_hwnd(hwnd) == pid and self._bound_pid in (None, pid)
+                    and self._win.NativeWindowHandle == hwnd and self.current_chat() == chat)
+
         try:
-            self._click_ctrl(btn)
-            rhythm.nap(0.8)
+            if self._uia_find_menu_item(name) is not None:
+                return False
+            rhythm.gate('call')
+            for _ in range(4):
+                stats = {}
+                buttons = [c for c, _ in _walk_controls(
+                    win, deadline=time.monotonic()+1, stats=stats,
+                    prune=lambda c: c.ControlTypeName == 'ListControl')
+                    if c.ControlTypeName == 'ButtonControl' and _leaf_id(c) == 'voip_button'
+                    and c.ProcessId == pid and not c.IsOffscreen and c.IsEnabled]
+                if stats['truncated'] or len(buttons) > 1:
+                    return False
+                if buttons:
+                    break
+                time.sleep(.25)
+            if not buttons or not bound() or win32gui.GetForegroundWindow() != hwnd:
+                return False
+            if not self._click_ctrl(buttons[0]):
+                return False
+            for _ in range(4):
+                rhythm.nap(.4)
+                item = self._uia_find_menu_item(name)
+                if item is not None:
+                    fg = win32gui.GetForegroundWindow()
+                    if fg != hwnd and (self._pid_from_hwnd(fg) != pid
+                                       or win32gui.GetWindow(fg, win32con.GW_OWNER) != hwnd):
+                        return False
+                    return item.ProcessId == pid and bound() and self._uia_click_menu_item(item)
         except Exception:
             return False
-        # 菜单里选择 语音/视频 通话项
-        target_name = "视频通话" if video else "语音通话"
-        for _ in range(4):
-            try:
-                item = win.MenuItemControl(AutomationId="XMenuItem", Name=target_name)
-                if item.Exists(0.5, 0.2):
-                    self._click_ctrl(item)
-                    time.sleep(0.5)
-                    return True
-            except Exception:
-                pass
-            # 菜单可能延迟出现或树重建，重试
-            time.sleep(0.4)
         return False
 
     def _find_friend_avatar(self, dpi: int) -> Optional[Tuple[int, int]]:
@@ -1556,7 +1565,7 @@ class WeChatUIA:
 
     def poke(self, who: Optional[str] = None) -> bool:
         """右键对方头像，只点击本窗口实际弹出的「拍一拍」菜单项。"""
-        if not self.ensure_window():
+        if WxParam.BACKGROUND_SEND or not self.ensure_window():
             return False
         if who and self.current_chat() != who and not self.open_chat(who):
             return False
@@ -1612,35 +1621,36 @@ class WeChatUIA:
                                r.top + r.height() * 0.65))
         return cx, cy
 
-    def _latest_message_point(self) -> Optional[Tuple[int, int]]:
-        """最新一条消息行内气泡内容的重心（绝对屏幕坐标）；不可用时 None。
-
-        消息行控件铺满整窗宽而气泡只占一侧，行中心落在空白处点不出菜单；
-        表情/贴纸/图片行同样有控件与像素，不依赖 OCR 文字（issue #49）。
-        """
-        lst = self._message_list()
-        if lst is None:
+    def _message_row(self, target=''):
+        """目标原文只能命中一个可见消息行，省略时取可视区最底部非系统消息。"""
+        needle = target.replace(' ', '')
+        if target and not needle.strip():
             return None
-        rows = list(lst.GetChildren())
-        # 取可视区内最底部（最新）的消息行；时间分隔行 ChatItemView 跳过
-        candidates = []
-        for ch in rows:
-            try:
-                cn = ch.ClassName or ""
-                if not cn.startswith("mmui::Chat"):
-                    continue
-                if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
-                    continue
-                r = ch.BoundingRectangle
-                if r.bottom - r.top < 40:
-                    continue
-                candidates.append(r)
-            except Exception:
+        stats, rows = {}, []
+        for c, depth in _walk_controls(self._message_list(), 1, stats=stats,
+                                       deadline=time.monotonic()+1.5):
+            if not depth:
                 continue
-        if not candidates:
+            try:
+                cls = c.ClassName
+                if (not cls.startswith('mmui::Chat') or c.IsOffscreen or cls in
+                        ('mmui::ChatItemView', 'mmui::ChatSystemInfoItemView')):
+                    continue
+                r = c.BoundingRectangle
+                if r.bottom <= r.top or r.right <= r.left:
+                    continue
+                if not needle or needle in (c.Name or '').replace(' ', ''):
+                    rows.append((r.bottom, c))
+            except Exception:
+                return None
+        if stats['truncated'] or not rows or (needle and len(rows) != 1):
             return None
-        # 最新消息在可视区底部（消息列表打开即定位在最新），取 bottom 最大者
-        return self._row_content_point(max(candidates, key=lambda r: r.bottom))
+        return max(rows, key=lambda pair: pair[0])[1]
+
+    def _latest_message_point(self) -> Optional[Tuple[int, int]]:
+        """行中心可能在气泡之外，沿用消息内容重心定位。"""
+        row = self._message_row()
+        return self._row_content_point(row.BoundingRectangle) if row is not None else None
 
     def _right_click_latest_row(self, who: Optional[str] = None) -> Optional[Tuple[int, int]]:
         """打开会话并右键最新一条消息行，返回气泡内右键坐标 (x, y)；失败返回 None。"""
@@ -1730,6 +1740,8 @@ class WeChatUIA:
         超过 2 分钟撤回时限）则返回失败。UIA 不可用/未命中时降级到 OCR
         （全屏识别「撤回」文字定位点击）。两者都失败返回 False。
         """
+        if WxParam.BACKGROUND_SEND:
+            return False
         rhythm.gate('recall')
         pos = self._right_click_latest_row(who)
         if pos is None:
@@ -1769,9 +1781,7 @@ class WeChatUIA:
     def _set_text(self, ctrl, text: str) -> bool:
         """用 UIA ValuePattern 直接写文本：不动鼠标、不发按键，返回是否写成。
 
-        只给搜索框这类「填完就等它自己出结果」的控件用。聊天输入框不走这条
-        （见 :meth:`_paste_into`）：SetValue 不会让 Qt 控件获得焦点，而发送靠
-        的是回车键落到那个焦点上。
+        只给搜索框这类填完就等待结果的控件用。聊天面板要独立校验会话和草稿。
         """
         try:
             vp = ctrl.GetValuePattern()

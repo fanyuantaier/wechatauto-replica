@@ -390,7 +390,7 @@ class Chat:
 
         Args:
             who: 通话对象，不指定则使用当前聊天对象
-            video: True 尝试视频通话（当前版本未暴露视频按钮，通常失败）
+            video: True 在所属菜单内选择视频通话，找不到对应菜单项则失败。
 
         Returns:
             WxResponse

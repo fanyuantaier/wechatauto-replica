@@ -1,4 +1,4 @@
-"""附件粘贴期间临时提供 CF_HDROP，尽可能保持用户的剪贴板原样。"""
+"""前台粘贴附件或追加 @ 正文时临时借用剪贴板，保护用户新复制的内容。"""
 import ctypes
 import os
 import struct
@@ -54,11 +54,19 @@ def _formats():
         yield fmt
 
 
-@contextmanager
 def file_drop(path):
-    """仅在所有者与序列号均未改变时恢复；若用户复制了新内容则保留新内容。"""
     path = os.path.abspath(os.fsdecode(path))
     data = struct.pack('<5I', 20, 0, 0, 0, 1) + (path + '\0\0').encode('utf-16-le')
+    return _temporary(wc.CF_HDROP, data, (path,))
+
+
+def text_drop(text):
+    return _temporary(wc.CF_UNICODETEXT, text, text)
+
+
+@contextmanager
+def _temporary(content_format, data, expected):
+    """仅在所有者与序列号均未改变时恢复；若用户复制了新内容则保留新内容。"""
     private = cb.RegisterClipboardFormat('ExcludeClipboardContentFromMonitorProcessing')
     kernel = ctypes.WinDLL('kernel32')
     kernel.GlobalSize.argtypes = kernel.GlobalFree.argtypes = (wintypes.HANDLE,)
@@ -88,7 +96,10 @@ def file_drop(path):
 
     def verify():
         with _open(owner):
-            if not unchanged() or tuple(cb.GetClipboardData(wc.CF_HDROP)) != (path,):
+            if not unchanged():
+                raise ClipboardError('粘贴前剪贴板已变化')
+            current = cb.GetClipboardData(content_format)
+            if (tuple(current) if content_format == wc.CF_HDROP else current) != expected:
                 raise ClipboardError('粘贴前剪贴板已变化')
 
     try:
@@ -107,7 +118,7 @@ def file_drop(path):
             cb.EmptyClipboard()
             try:
                 cb.SetClipboardData(private, struct.pack('<I', 1))
-                cb.SetClipboardData(wc.CF_HDROP, data)
+                cb.SetClipboardData(content_format, data)
                 sequence = cb.GetClipboardSequenceNumber()
                 if not sequence or not unchanged():
                     raise ClipboardError('无法确认临时剪贴板所有者')

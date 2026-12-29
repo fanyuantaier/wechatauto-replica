@@ -44,7 +44,7 @@ class InputAbiTests(unittest.TestCase):
         sender = guia.WinInput.__new__(guia.WinInput)
         sender._user32 = User32()
         with patch.object(guia.rhythm, "key_hold"), patch.object(guia.rhythm, "type_gap"):
-            sender.type_unicode("@中")
+            sender.type_unicode("@中🐋")
 
         size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(observed, [
@@ -52,6 +52,10 @@ class InputAbiTests(unittest.TestCase):
             (1, size, 1, 0, ord("@"), 0x0006, 0, 0),
             (1, size, 1, 0, ord("中"), 0x0004, 0, 0),
             (1, size, 1, 0, ord("中"), 0x0006, 0, 0),
+            (1, size, 1, 0, 0xd83d, 0x0004, 0, 0),
+            (1, size, 1, 0, 0xd83d, 0x0006, 0, 0),
+            (1, size, 1, 0, 0xdc0b, 0x0004, 0, 0),
+            (1, size, 1, 0, 0xdc0b, 0x0006, 0, 0),
         ])
 
     def test_empty_unicode_does_not_submit_input(self):
