@@ -225,6 +225,8 @@ class HumanMessage(BaseMessage, ABC):
 
     @uilock
     def select_option(self, option: str, timeout=2) -> WxResponse:
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式不打开消息菜单')
         if not self.exists():
             return WxResponse.failure('消息对象已失效')
         self._click(right=True, x=self._bias * 2, y=WxParam.DEFAULT_MESSAGE_YBIAS)
@@ -279,7 +281,4 @@ class HumanMessage(BaseMessage, ABC):
         if not self.select_option('引用', timeout=timeout):
             return WxResponse.failure('当前消息无法引用')
 
-        if at:
-            self.parent.input_at(at)
-
-        return self.parent.send_text(text)
+        return self.parent.send_msg(text, at=at)

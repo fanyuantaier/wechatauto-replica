@@ -22,7 +22,7 @@ class ChatWindowTests(unittest.TestCase):
         self.uia._clear_transparent = Mock(return_value=[(1, 2)])
         self.uia._restore_transparent = Mock()
         self.wx = object.__new__(WeChat)
-        self.wx._gui = SimpleNamespace(main_hwnd=1, _get_uia=lambda: self.uia)
+        self.wx._gui = SimpleNamespace(main_hwnd=1, pid=202, _get_uia=lambda: self.uia)
         self.window = dict(hwnd=2, title='测试', cls='Qt51514QWindowIcon')
         rect = SimpleNamespace(left=0, top=0, right=100, bottom=40)
         self.row = SimpleNamespace(AutomationId='session_item_测试', BoundingRectangle=rect)
@@ -31,7 +31,7 @@ class ChatWindowTests(unittest.TestCase):
         self.uia._session_row = Mock(return_value=self.row)
         self.uia._uia_find_menu_item = Mock(return_value=self.menu)
         self.uia._anchor = Mock(return_value=SimpleNamespace(
-            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=2, Name='测试'))
+            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=2, Name='测试', ProcessId=202))
 
     def test_double_click_off_uses_base_interval(self):
         self.check_double_click('off', 0.100)
@@ -74,7 +74,7 @@ class ChatWindowTests(unittest.TestCase):
     def test_duplicate_standalone_windows_are_not_picked_by_enumeration_order(self):
         self.wx._list_top_windows = Mock(return_value=[self.window, dict(self.window, hwnd=3)])
         self.uia._anchor.side_effect = lambda h: SimpleNamespace(
-            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=h, Name='测试')
+            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=h, Name='测试', ProcessId=202)
         self.assertIsNone(self.wx._open_chat_window('测试'))
         self.uia._set_cursor.assert_not_called()
 

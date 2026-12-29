@@ -526,9 +526,10 @@ class WeChatGUI:
         self._send_button_ratio = SEND_BUTTON_RATIO
         self.layout_profile = 'wide'      # 由 _update_layout() 按窗口比例刷新
         self._main_title = title          # 失联重挂时按同一标题重找
+        self._fixed_window = hwnd is not None
         self.main_hwnd = hwnd or self._find_main_window(title)
         if not self.main_hwnd:
-            raise RuntimeError('未找到微信主窗口，请确认微信已登录并运行')
+            raise RuntimeError('未找到唯一的微信主窗口，请确认微信已登录；多账号请显式传入 hwnd')
         self.render_hwnd = self._find_render_window(self.main_hwnd)
         if not self.render_hwnd:
             # 找不到渲染子窗口（Qt 改版等）→ 直接用主窗口矩形计算坐标
@@ -577,87 +578,42 @@ class WeChatGUI:
             ctypes.windll.kernel32.CloseHandle(h)
         return ''
 
-    def _looks_like_main_window(self, hwnd: int) -> bool:
-        """多特征联合判断是否为微信主窗口（类名只是软条件之一）。
-
-        特征：标题含微信关键字 / 类名前缀 Qt51514QWindowIcon* /
-        进程名为 weixin.exe / 可见 / 尺寸 >= MIN_WINDOW_SIZE。任一项都不
-        单独成立，评分（权重和）>=5 才认可，防止 Qt 升级改名后失效。
-        """
+    def _looks_like_main_window(self, hwnd: int, title: str = WX_MAIN_WIN_TITLE) -> bool:
+        """同时验证进程和完整标题。类名前缀随 Qt 版本变化，不能据其独立确定主窗。"""
+        from .uia_driver import _title_is_main
         u = self._input._user32
         if not u.IsWindow(hwnd) or not u.IsWindowVisible(hwnd):
             return False
         buf = ctypes.create_unicode_buffer(256)
-        cls = ctypes.create_unicode_buffer(256)
-        u.GetWindowTextW(hwnd, buf, 256)
-        u.GetClassNameW(hwnd, cls, 256)
-        title, cls_name = buf.value.strip(), cls.value
-        score = 0
-        if any(k in title for k in MAIN_TITLE_KEYWORDS):
-            score += 5
-        if cls_name.startswith(WX_MAIN_WIN_CLASS_PREFIX):
-            score += 4
-        if self._process_name(self._get_pid(hwnd)) == PROCESS_NAME:
-            score += 3
-        rr = wintypes.RECT()
-        u.GetWindowRect(hwnd, ctypes.byref(rr))
-        w_, h_ = rr.right - rr.left, rr.bottom - rr.top
-        if w_ >= MIN_WINDOW_SIZE or h_ >= MIN_WINDOW_SIZE \
-                or (0 < w_ < h_ and h_ >= MIN_WINDOW_PORTRAIT):
-            score += 2
-        return score >= 5
+        u.GetWindowTextW(hwnd, buf, len(buf))
+        name = buf.value.strip()
+        if not (_title_is_main(name) if title in MAIN_TITLE_KEYWORDS else name and name == title):
+            return False
+        if self._process_name(self._get_pid(hwnd)) != PROCESS_NAME:
+            return False
+        if u.IsIconic(hwnd):
+            return True
+        rect = wintypes.RECT()
+        u.GetWindowRect(hwnd, ctypes.byref(rect))
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        return (w > 0 and h > 0 and
+                (max(w, h) >= MIN_WINDOW_SIZE or (w < h and h >= MIN_WINDOW_PORTRAIT)))
 
     def _find_main_window(self, title: str) -> int:
-        """多特征兜底定位微信主窗口。
+        """多个账号均可见时要求显式传 HWND，不能按面积或枚举顺序代选。"""
+        matches = []
 
-        类名前缀不再是硬条件（Qt 升级 Qt51514→Qt6xxx 后会改名），改为在
-        所有可见顶层窗口中按「标题/类名/进程名/可见/尺寸」评分，取最高分。
-        找不到时退回按标题精确查找。
-        """
-        u = self._input._user32
-        scored = []
-        cb_ref = []
-
-        def _cb(h, lp):
-            if not u.IsWindowVisible(h):
-                return True
-            buf = ctypes.create_unicode_buffer(256)
-            cls = ctypes.create_unicode_buffer(256)
-            u.GetWindowTextW(h, buf, 256)
-            u.GetClassNameW(h, cls, 256)
-            title_text, cls_name = buf.value.strip(), cls.value
-            if not (title_text or cls_name):
-                return True
-            score = 0
-            if any(k in title_text for k in MAIN_TITLE_KEYWORDS):
-                score += 5
-            if cls_name.startswith(WX_MAIN_WIN_CLASS_PREFIX):
-                score += 4
-            if self._process_name(self._get_pid(h)) == PROCESS_NAME:
-                score += 3
-            rr = wintypes.RECT()
-            u.GetWindowRect(h, ctypes.byref(rr))
-            w = rr.right - rr.left
-            ht = rr.bottom - rr.top
-            if w > 0 and ht > 0:
-                if w >= MIN_WINDOW_SIZE or ht >= MIN_WINDOW_SIZE \
-                        or (w < ht and ht >= MIN_WINDOW_PORTRAIT):
-                    score += 2
-                if score >= 5:
-                    scored.append((score, w * ht, h))
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def collect(hwnd, _):
+            try:
+                if self._looks_like_main_window(hwnd, title):
+                    matches.append(hwnd)
+            except Exception:
+                pass
             return True
 
-        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-        cb_ref.append(CB(_cb))
-        u.EnumWindows(cb_ref[0], 0)
-        if scored:
-            scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
-            return scored[0][2]
-        # 完全找不到时退回按标题精确查找
-        hwnd = u.FindWindowW(None, title)
-        if hwnd and self._looks_like_main_window(hwnd):
-            return hwnd
-        return 0
+        self._input._user32.EnumWindows(collect, 0)
+        return matches[0] if len(matches) == 1 else 0
 
     def _find_render_window(self, main_hwnd: int) -> int:
         u = self._input._user32
@@ -973,6 +929,8 @@ class WeChatGUI:
         里面），这里只补"重新找到新主窗口"这一步——此前长驻进程在这类
         失联后永远 is_alive()==False，只能整对象重建。
         """
+        if getattr(self, '_fixed_window', False):
+            return False
         hwnd = self._find_main_window(getattr(self, '_main_title', WX_MAIN_WIN_TITLE))
         if not hwnd:
             wxlog.warning('主窗口失联且未能重新定位（微信未运行？）')
@@ -982,35 +940,11 @@ class WeChatGUI:
         wxlog.info(f'微信主窗口已重挂（新 hwnd 0x{hwnd:x}）——大概率是微信中途重启或更新')
         return True
 
-    def _find_chat_window(self, name: str) -> int:
-        """在当前微信进程的所有可见窗口中，找标题含 name 前2字与“聊天记录”的独立聊天窗。"""
-        u = self._input._user32
-        wx_pid = self._get_pid(self.main_hwnd)
-        frag = name[:2]
-        found = 0
-        cb_ref = []
-
-        def _cb(h, lp):
-            nonlocal found
-            pid = wintypes.DWORD()
-            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
-            if pid.value != wx_pid or not u.IsWindowVisible(h):
-                return True
-            buf = ctypes.create_unicode_buffer(256)
-            u.GetWindowTextW(h, buf, 256)
-            title = buf.value
-            if title and '聊天记录' in title and frag in title:
-                found = h
-                return False
-            return True
-
-        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-        cb_ref.append(CB(_cb))
-        u.EnumWindows(cb_ref[0], 0)
-        return found
-
     def is_alive(self) -> bool:
-        return bool(self._input._user32.IsWindow(self.main_hwnd))
+        if not self._input._user32.IsWindow(self.main_hwnd):
+            return False
+        pid = getattr(self, 'pid', None)
+        return not pid or self._get_pid(self.main_hwnd) == pid
 
     # ------------------------------------------------------------------
     # 前台与可用性
@@ -1605,9 +1539,7 @@ class WeChatGUI:
     def open_chat(self, name: str, exact: bool = False) -> bool:
         """打开指定会话的聊天窗口（优先 UIA，其次 OCR 侧栏/搜索）。
 
-        微信 4.x 行为：点侧栏会话在主窗右侧面板打开；搜索下拉点联系人则
-        打开独立聊天窗口（标题“昵称与X的聊天记录”）。本方法两条路都处理，
-        打开后把 GUI 操作目标切到对应窗口，并验证会话真正打开。
+        只接受绑定的聊天面板，搜索打开的聊天记录窗口没有发送区。
         """
         if WxParam.BACKGROUND_SEND:
             from ._uia_send import background_ready
@@ -1638,7 +1570,7 @@ class WeChatGUI:
                 rx, ry = pos
                 # 行已是当前高亮（会话已打开）：再点一次会关闭它，直接确认
                 if self._row_is_active(ry):
-                    if self._pane_has_content():
+                    if self._chat_is_open(name):
                         return True
                     # 高亮但面板空白：不点击（点击会关闭会话），交给搜索兜底
                     wxlog.debug(f'会话 {name} 行已高亮但面板空白，跳过点击')
@@ -1649,38 +1581,15 @@ class WeChatGUI:
             wxlog.debug(f'侧栏未确认打开 {name}，重试')
             time.sleep(0.5)
         # 侧栏找不到 → 搜索框回退（搜索下拉易误开独立历史窗，仅作最后手段）
-        if self._search_chat(name):
-            sub = self._find_chat_window(name)
-            if sub:
-                _restore_keep_maximize(self._input._user32, sub)
-                self._input._user32.SetForegroundWindow(sub)
-                time.sleep(0.5)
-                self.use_window(sub)
-                time.sleep(0.3)
-                return True
-            if self._chat_open_confirmed(name):
-                return True
-        return False
+        return (self._search_chat(name)
+                and self._input._user32.GetForegroundWindow() == self.main_hwnd
+                and self._chat_open_confirmed(name))
 
     def _chat_open_confirmed(self, name: str) -> bool:
-        """点击会话后轮询确认已打开。
-
-        微信 4.x 聊天标题为浅灰渲染、OCR 常读不到，因此标题命中算最可靠
-        证据，读不到时以「消息区已渲染非空白」作为会话已打开的判据。
-        注意：若此前已开着其它会话，面板非空白并不代表目标已打开，
-        必须优先看标题命中。
-        """
-        for _ in range(5):
-            time.sleep(0.6)
-            if self._chat_is_open(name):
-                return True
-        # 标题始终读不到才退而求其次：面板有内容且非目标会话也算打开
-        # （点错会话时标题会匹配到别的名字，标题优先可拦截误开）
-        for _ in range(3):
+        """原会话在切换时仍有内容，只有目标名称可以确认切换。"""
+        for _ in range(8):
             time.sleep(0.4)
             if self._chat_is_open(name):
-                return True
-            if self._pane_has_content():
                 return True
         return False
 
@@ -1717,8 +1626,7 @@ class WeChatGUI:
                 wxlog.debug(f'UIA 读当前会话失败：{exc!r}')
                 cur = None
             if cur:
-                return cur == name or (len(name) >= 2 and name in cur) or (
-                    len(cur) >= 2 and cur in name)
+                return bool(name and re.fullmatch(re.escape(name) + r'(?:\s*[(（]\d+[)）])?', cur))
         if not ScreenOCR.available():
             return False
         try:

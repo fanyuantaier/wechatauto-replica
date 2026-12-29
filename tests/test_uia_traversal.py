@@ -769,7 +769,180 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(verify('test.png'))
 
 
+class WindowIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.wx = wx = object.__new__(WeChat)
+        wx._gui = gui = object.__new__(WeChatGUI)
+        wx._db = Mock()
+        wx._db.search_contact.return_value = []
+        gui.main_hwnd, gui.pid = 22, 202
+        gui._input = SimpleNamespace(_user32=Mock())
+        gui._get_pid = lambda h: 202 if h in (22, 23, 24) else 101
+        gui._find_render_window = lambda h: h
+        gui._update_render_rect = Mock()
+        gui._get_uia = Mock(side_effect=AssertionError('列出独立窗不需要置前'))
+        self.roots = {}
+        for h in (23, 24, 25):
+            row = Node(h, hwnd=h, cls='mmui::ChatSingleWindow', name='甲')
+            row.ProcessId = gui._get_pid(h)
+            self.roots[h] = row
+        self.roots[24].ClassName = 'mmui::SearchMsgUniqueChatWindow'
+        wx._list_top_windows = lambda: [dict(hwnd=h, cls='QtWindow', title='甲')
+                                        for h in self.roots]
+        p = patch.object(WeChatUIA, '_anchor', side_effect=self.roots.get)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_standalone_does_not_rebind_main_or_accept_history_or_foreign_pid(self):
+        chats = self.wx.GetAllSubWindow()
+        self.assertEqual([(c.who, c._gui.main_hwnd) for c in chats], [('甲', 23)])
+        self.assertEqual(self.wx.GetSubWindow('甲')._gui.main_hwnd, 23)
+        self.wx._open_chat_window = Mock(return_value=23)
+        chat = self.wx.ChatWindow('甲')
+        self.assertEqual(chat._gui.main_hwnd, 23)
+        self.assertEqual(self.wx._gui.main_hwnd, 22)
+        self.assertIsNot(chat._gui, self.wx._gui)
+        self.assertFalse(chat._gui._reacquire_main_window())
+
+    def test_ambiguous_close_and_background_open_never_send_global_keys(self):
+        self.roots[24].ClassName = 'mmui::ChatSingleWindow'
+        with patch('ctypes.windll.user32') as user32, patch('time.sleep'):
+            self.assertFalse(self.wx.CloseChatWindow('甲'))
+            self.assertIsNone(self.wx.GetSubWindow('甲'))
+            with patch.object(WxParam, 'BACKGROUND_SEND', True):
+                self.assertIsNone(self.wx.ChatWindow('甲'))
+                self.assertIsNone(self.wx.ChatWindow('乙'))
+            user32.keybd_event.assert_not_called()
+
+    def test_similar_name_or_unrelated_rendered_panel_never_confirms_a_switch(self):
+        gui = self.wx._gui
+        gui._get_uia = Mock(return_value=Mock(current_chat=Mock(return_value='项目二群')))
+        self.assertFalse(gui._chat_is_open('项目'))
+        gui._pane_has_content = Mock(return_value=True)
+        with patch('time.sleep'):
+            self.assertFalse(gui._chat_open_confirmed('另一个会话'))
+
+    def test_close_targets_the_one_confirmed_window_without_global_keystrokes(self):
+        root = self.roots[23]
+        root.GetWindowPattern = Mock()
+        self.wx._gui._input._user32.IsWindow.return_value = False
+        with patch('ctypes.windll.user32') as user32, patch('time.sleep'):
+            self.assertTrue(self.wx.CloseChatWindow('甲'))
+            root.GetWindowPattern.return_value.Close.assert_called_once_with()
+            user32.keybd_event.assert_not_called()
+
+    def test_auto_discovery_rejects_foreign_titles_and_multiple_accounts(self):
+        gui = self.wx._gui
+        u = gui._input._user32
+        names = {22: '微信（2）', 23: '微信聊天记录', 25: '微信'}
+        u.EnumWindows.side_effect = lambda cb, arg: [cb(h, arg) for h in names]
+        u.GetWindowTextW.side_effect = lambda h, buf, size: setattr(buf, 'value', names[h])
+        u.GetClassNameW.side_effect = lambda h, buf, size: setattr(buf, 'value', 'QtWindow')
+        u.IsWindowVisible.return_value = u.IsWindow.return_value = u.IsIconic.return_value = True
+        gui._process_name = lambda pid: 'weixin.exe' if pid == 202 else 'other.exe'
+        self.assertEqual(gui._find_main_window('微信'), 22)
+        names[23] = 'Weixin'
+        self.assertFalse(gui._find_main_window('微信'))
+        names.pop(22)
+        names.pop(23)
+        self.assertFalse(gui._find_main_window('微信'))
+
+
+class LegacyWrapperTests(unittest.TestCase):
+    def setUp(self):
+        from wechatauto.ui.chatbox import ChatBox
+        from wechatauto.ui.main import WeChatSubWnd
+        self.root = object.__new__(WeChatSubWnd)
+        self.root.root = self.root
+        self.root.control = SimpleNamespace(NativeWindowHandle=22, ProcessId=202,
+                                            ClassName='mmui::ChatSingleWindow', Name='甲')
+        self.root._pid = 202
+        self.box = self.root._chat_api = object.__new__(ChatBox)
+        self.box.root = self.box.parent = self.root
+        self.box.clear_edit = self.box._show = Mock(side_effect=AssertionError('不应清空或激活'))
+        self.gui = Mock(pid=202, main_hwnd=22)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch('wechatauto.guia.WeChatGUI', return_value=self.gui))
+        self.pid = stack.enter_context(patch.object(WeChatUIA, '_pid_from_hwnd', return_value=202))
+
+    def test_chatbox_delegates_once_instead_of_clearing_or_repeating_input(self):
+        self.gui.send_msg.return_value = WxResponse.failure('未确认')
+        self.assertFalse(self.root.send_msg('正文', '甲'))
+        self.gui.send_msg.assert_called_once_with('正文', '甲')
+        self.root.send_msg('正文', '甲', at=['成员'])
+        self.gui.at_member.assert_called_once_with(['成员'], '正文', '甲')
+        self.gui.send_file.return_value = WxResponse.failure('未确认')
+        self.assertFalse(self.root.send_files(['a.png', 'b.gif'], '甲'))
+        self.gui.send_file.assert_called_once_with('a.png', '甲')
+
+    def test_chatbox_stops_when_window_is_reused(self):
+        self.pid.return_value = 303
+        self.assertFalse(self.box.send_text('正文'))
+        self.gui.send_msg.assert_not_called()
+
+    def test_legacy_lookup_checks_window_class_pid_and_ambiguous_titles(self):
+        from wechatauto.ui.main import WeChatSubWnd
+        roots = {i: Mock(NativeWindowHandle=i, ProcessId=202, Name='甲',
+                         ClassName='mmui::ChatSingleWindow') for i in (22, 23, 24)}
+        roots[23].ClassName = 'mmui::SearchMsgUniqueChatWindow'
+        roots[24].ProcessId = 303
+        with patch('wechatauto.ui.main.GetAllWindows', return_value=[
+                (i, 'QtWindow', '甲') for i in roots]), \
+                patch('wechatauto.ui.main.uia.ControlFromHandle', side_effect=roots.get), \
+                patch('win32gui.IsWindow', return_value=True), \
+                patch('win32gui.GetClassName', return_value='QtWindow'), \
+                patch('win32gui.GetWindowText', return_value='甲'), \
+                patch('win32gui.IsWindowVisible', return_value=True), \
+                patch('wechatauto.ui.main.ChatBox'):
+            self.assertIs(WeChatSubWnd('甲', self.root, timeout=0).control, roots[22])
+            roots[23].ClassName = 'mmui::ChatSingleWindow'
+            self.assertIsNone(WeChatSubWnd('甲', self.root, timeout=0).control)
+            self.assertIsNone(WeChatSubWnd(24, self.root, timeout=0).control)
+
+    def test_session_double_click_requires_exact_unique_row_with_bounded_wait(self):
+        from wechatauto.ui.sessionbox import SessionBox
+        session = object.__new__(SessionBox)
+        session.root = self.root
+        session.switch_chat = Mock(return_value='甲')
+        session.session_list = Mock()
+        row = Mock(content='甲团队')
+        row.name = '甲团队'
+        session.get_session = Mock(return_value=[row])
+        with patch('time.sleep'), patch('time.monotonic', side_effect=[0, .1, 20]), \
+                patch('wechatauto.ui.sessionbox.uia.IsElementInWindow', return_value=True):
+            self.assertFalse(session.open_separate_window('甲'))
+        row.double_click.assert_not_called()
+        row.name = '甲'
+        with patch('wechatauto.ui.sessionbox.uia.IsElementInWindow', return_value=True):
+            session.get_session.return_value = [row, row]
+            self.assertFalse(session.open_separate_window('甲'))
+            session.get_session.return_value = [row]
+            self.assertTrue(session.open_separate_window('甲'))
+        row.double_click.assert_called_once_with()
+
+
 class DispatchTests(unittest.TestCase):
+    def test_new_messages_keep_ties_across_polls_and_batch_boundaries(self):
+        chat = object.__new__(Chat)
+        chat._wxid, chat._last_seq, chat._db = 'peer', None, Mock()
+        chat._db.get_self_info.return_value = {'username': 'self'}
+        rows = [dict(sort_seq=7, shard='a', local_id=1)]
+        chat._db.get_messages.side_effect = lambda who, limit, offset=0: rows[::-1][offset:offset+limit]
+        chat._db.get_new_messages.side_effect = lambda who, since_seq, limit: [
+            r for r in rows if r['sort_seq'] > since_seq][:limit]
+        with patch('wechatauto.wx._db_row_to_message', side_effect=lambda r, *a: r):
+            self.assertEqual(chat.GetNewMessage(), [])
+            rows.append(dict(sort_seq=7, shard='b', local_id=1))
+            self.assertEqual(chat.GetNewMessage(), rows[-1:])
+            rows.extend(dict(sort_seq=8, shard='a', local_id=i) for i in range(2, 207))
+            self.assertEqual(chat.GetNewMessage(max_backlog=202), rows[2:204])
+            self.assertEqual(chat.GetNewMessage(), rows[204:])
+            self.assertEqual(chat.GetNewMessage(), [])
+            chat._last_seq = None
+            self.assertEqual(chat.GetNewMessage(), [])
+            self.assertEqual(chat.GetNewMessage(), [])
+
     def test_failed_chat_switch_cannot_reuse_another_input(self):
         wx = object.__new__(WeChat)
         wx._gui = Mock()
