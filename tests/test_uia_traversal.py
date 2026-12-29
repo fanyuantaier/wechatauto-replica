@@ -46,6 +46,14 @@ class Node:
 
 
 class TraversalTests(unittest.TestCase):
+    def test_stale_control_during_pruning_marks_the_scan_incomplete(self):
+        from wechatauto.uia_driver import _walk_controls
+        stats = {}
+        stale = Mock(side_effect=RuntimeError('控件刚被移除'))
+        root = Node(1, children=[Node(2)])
+        self.assertEqual(list(_walk_controls(root, stats=stats, prune=stale)), [(root, 0)])
+        self.assertTrue(stats['truncated'])
+
     def test_main_titles_support_unread_counts_but_not_similar_windows(self):
         for title in ('微信', '微信(2)', 'Weixin （99+）', 'WeChat'):
             self.assertTrue(_title_is_main(title))
@@ -253,6 +261,28 @@ class ChatLayoutTests(ChatTree):
             self.assertEqual(self.u._resolve_search_keyword('目标'), ['目标', '工作联系', '同事'])
             self.assertEqual(self.u._resolve_search_keyword('同'), ['同'])
 
+    def test_recall_never_clicks_screen_text_when_the_owned_menu_is_missing(self):
+        self.main.ProcessId = 202
+        self.u._pid_from_hwnd = Mock(return_value=202)
+        self.u._owned_menus = Mock(return_value=[])
+        self.u._right_click_latest_row = Mock(return_value=(40, 50))
+        self.u._uia_find_menu_item = Mock(return_value=None)
+        self.u._uia_click_menu_item = Mock()
+        self.u._set_cursor = self.u._right_click = self.u._left_click = Mock()
+        with patch('wechatauto.uia_driver.win32gui') as windows, \
+                patch('wechatauto.rhythm.gate'), patch('wechatauto.rhythm.nap'), \
+                patch('PIL.ImageGrab.grab') as screenshot, \
+                patch('wechatauto.guia.ScreenOCR.recognize', return_value=[('撤回', 0, 0, 60, 20)]):
+            windows.GetForegroundWindow.return_value = 22
+            self.assertFalse(self.u.recall_last_message(self.title.Name))
+            screenshot.assert_not_called()
+            self.u._left_click.assert_not_called()
+            item = Node(91, name='撤回', kind='MenuItemControl')
+            item.ProcessId = 202
+            self.u._uia_find_menu_item.side_effect = [None, item]
+            self.assertTrue(self.u.recall_last_message(self.title.Name))
+            self.u._uia_click_menu_item.assert_called_once_with(item)
+
     def test_deep_dump_diagnostics_and_node_budget(self):
         out = io.StringIO()
         with patch('sys.stdout', out):
@@ -448,6 +478,39 @@ class BackgroundTests(ChatTree):
         self.windows.PostMessage.assert_not_called()
         self.gui._get_uia.assert_not_called()
 
+    def test_native_id_requires_matching_visible_row_without_clicking_it(self):
+        row = Node(50, cls='mmui::ChatSessionCell', kind='ListItemControl',
+                   aid='list.session_item_account', name=self.title.Name + '\n摘要')
+        row.ProcessId = 202
+        selected = SimpleNamespace(IsSelected=False)
+        row.GetSelectionItemPattern = lambda: selected
+        sessions = Node(51, aid='main.session_list', kind='ListControl', children=[row])
+        self.main.children.append(sessions)
+        self.assertFalse(self.gui.send_msg('内容', 'account'))
+        self.assertEqual(self.writes, [])
+        selected.IsSelected = True
+        self.assertTrue(self.gui.send_msg('内容', 'account'))
+        self.gui._send_watermark = Mock(side_effect=lambda _: setattr(selected, 'IsSelected', False))
+        self.assertFalse(self.gui.send_msg('内容', 'account', verify=True))
+        self.assertEqual(self.writes, ['内容'])
+        selected.IsSelected = True
+        sessions.children.append(Node(52, cls=row.ClassName, name=self.title.Name))
+        self.assertFalse(self.gui.send_msg('内容', 'account'))
+        self.assertEqual(self.clicks, [22])
+
+    def test_file_marker_after_new_user_input_is_neither_sent_nor_erased(self):
+        from wechatauto._uia_send import _Composer, send
+        self.windows.GetForegroundWindow.return_value = 22
+        def paste(composer, expected, **kw):
+            self.write(expected)
+            composer.pasted = True
+            composer.window.last_click = 0
+        with patch.object(_Composer, '_paste', paste):
+            self.assertFalse(send(self.u, self.title.Name, path=__file__))
+        self.assertIn('草稿', self.u._send_error)
+        self.assertEqual(self.writes, ['\ufffc'])
+        self.assertEqual(self.clicks, [])
+
     def test_background_public_actions_stop_before_opening_any_foreground_menu(self):
         wx = object.__new__(WeChat)
         wx._gui, wx.who = self.gui, self.edit.Name
@@ -535,7 +598,7 @@ class BackgroundTests(ChatTree):
                 patch.object(WxParam, 'BACKGROUND_SEND', False), \
                 patch('wechatauto._uia_send.send', return_value=False) as send:
             self.u._send_error, self.u._send_attempted = '目标不唯一', False
-            result = self.gui.at_member(['甲', '乙', '甲'], '文本', self.title.Name)
+            result = self.gui.at_member(['甲', '@乙', '@甲'], '文本', self.title.Name)
             self.assertFalse(result)
             self.assertEqual(send.call_args.kwargs['members'], ['甲', '乙'])
             self.assertFalse(self.gui.reply_msg('正文', self.title.Name, target_text='目标'))
@@ -593,7 +656,9 @@ class BackgroundTests(ChatTree):
 
     def test_changed_draft_is_never_erased_or_submitted(self):
         self.legacy.SetValue = lambda text: self.write(text + '用户补充')
-        self.assertFalse(self.send())
+        result = self.send()
+        self.assertFalse(result)
+        self.assertIn('草稿', result['message'])
         self.assertEqual(self.writes, ['文字🐋\n𠮷用户补充'])
         self.assertEqual(self.clicks, [])
 

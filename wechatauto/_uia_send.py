@@ -46,6 +46,7 @@ class _Window:
         self.foreground = gui.GetForegroundWindow()
         self.focused = False
         self.last_click = None
+        self.selection = None
 
     def _owned(self):
         return (self.pid and self.uia._pid_from_hwnd(self.hwnd) == self.pid
@@ -60,6 +61,15 @@ class _Window:
             raise SendError('绑定窗口已变化、不可见或有模态对话框')
         if self.background and self._wechat_active():
             raise SendError('微信进入前台，已停止后台操作')
+        if self.selection is not None:
+            row, aid = self.selection
+            try:
+                selected = (row.ProcessId == self.pid and row.AutomationId == aid
+                            and not row.IsOffscreen and row.GetSelectionItemPattern().IsSelected)
+            except Exception:
+                selected = False
+            if not selected:
+                raise SendError('无法确认目标账号仍是选中会话')
         if not self.background:
             fg = gui.GetForegroundWindow()
             if fg != self.hwnd and (not fg or self.uia._pid_from_hwnd(fg) != self.pid
@@ -153,6 +163,17 @@ class _Window:
             if u._win.AutomationId == 'ChatSingleWindow' + who:
                 return current
             raise SendError('目标与独立聊天窗口不符')
+        if current and anchors.get('session_list'):
+            # 调用方可能传原生账号。账号标识与完整标题必须指向同一条可见会话行。
+            row = u._session_row(who)
+            if (row is not None and row.ProcessId == self.pid
+                    and (row.Name or '').split('\n', 1)[0].strip() == current):
+                by_name = u._session_row(current)
+                key = _control_key(row)
+                if by_name is not None and key[0] == 'uia' and key == _control_key(by_name):
+                    self.selection = (row, row.AutomationId)
+                    self.check()
+                    return current
         if self.background:
             raise SendError('后台发送要求先打开指定会话，不自动点击搜索浮层或切换聊天')
         if not u.open_chat(who):
@@ -369,12 +390,15 @@ class _Composer:
         for _ in range(2):
             time.sleep(.08)
             edit, _ = self.controls()
-            if _value(edit) != expected or ((self.pasted or self.prefix) and (
+            actual = _value(edit)
+            if actual == '':
+                return True
+            if actual != expected or ((self.pasted or self.prefix) and (
                     self.window.last_click != win32api.GetLastInputInfo()
                     or self.window.uia._send_attempted)):
-                return
+                return False
         edit.GetLegacyIAccessiblePattern().SetValue('')
-        _wait(self._cleared, WAIT_CLEAR, '未确认清空本次文字草稿')
+        return _wait(self._cleared, WAIT_CLEAR, '未确认清空本次草稿')
 
     def submit(self, text=None, path=None, members=(), quote=None):
         w = self.window
@@ -407,13 +431,20 @@ class _Composer:
             button = self._ready(expected)
             if not button:
                 raise SendError('提交前草稿发生变化')
+            if (self.pasted or self.prefix) and w.last_click != win32api.GetLastInputInfo():
+                raise SendError('检测到其他输入，未提交，请检查草稿')
             w.uia._send_attempted = True
             w.click(button)
             _wait(self._cleared, WAIT_CLEAR, '已提交但未确认清空，为避免重复不再重试')
             return True
-        except BaseException:
+        except BaseException as exc:
             if self.written or self.pasted or self.prefix:
-                self._restore(self.prefix if self.prefix and not self.pasted else expected)
+                try:
+                    cleared = self._restore(self.prefix if self.prefix and not self.pasted else expected)
+                except Exception:
+                    cleared = False
+                if not cleared and isinstance(exc, Exception):
+                    raise SendError('无法安全清理，请检查当前会话的草稿和消息记录，不再自动重试') from exc
             raise
 
 

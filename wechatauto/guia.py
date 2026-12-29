@@ -2574,8 +2574,8 @@ class WeChatGUI:
         response = self._send_by_panel(who, verify, path=path, uia=uia)
         if response is not None:
             return response
-        if self._window_kind(uia) == 'history':
-            return WxResponse.failure('聊天记录窗口不支持发送附件')
+        if self._window_kind(uia) in ('chat', 'history'):
+            return WxResponse.failure('未确认独立聊天窗口的附件输入区，未尝试坐标回退')
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         # 会话复用：目标仍是当前已打开会话且输入框可探测时跳过 open_chat
@@ -2599,21 +2599,6 @@ class WeChatGUI:
                    verify: bool = False) -> WxResponse:
         """发送本地图片（剪贴板粘贴路线，微信自动作为图片消息插入）。"""
         return self._send_attachment(path, who, verify, '图片')
-
-    def _target_seq(self, who: Optional[str]) -> int:
-        """取目标会话当前最大 sort_seq，作为发送后校验的基线。"""
-        try:
-            db = self._get_db()
-            if not who:
-                who = db.get_self_info()['username']
-            else:
-                hits = db.search_contact(who)
-                if hits:
-                    who = hits[0]["username"]
-            msgs = db.get_messages(who, limit=1)
-            return msgs[0]['sort_seq'] if msgs else 0
-        except Exception:
-            return 0
 
     def _verify_attachment_sent(self, path: str, who: Optional[str],
                                 before_seq=0) -> bool:
@@ -2720,7 +2705,8 @@ class WeChatGUI:
         """
         if WxParam.BACKGROUND_SEND:
             return WxResponse.failure('后台模式不打开引用菜单，请在前台模式发送')
-        if not text or not text.strip() or (target_text and not target_text.strip()):
+        if (not isinstance(text, str) or not text.strip() or
+                (target_text is not None and (not isinstance(target_text, str) or not target_text.strip()))):
             return WxResponse.failure('引用正文和指定的原文不能是空白')
         response = self._send_by_panel(who, verify, text=text, quote=target_text or '',
                                        uia=self._get_uia())
@@ -2814,7 +2800,9 @@ class WeChatGUI:
         names = member if isinstance(member, (list, tuple)) else [member]
         if not names or any(not isinstance(n, str) or not n.strip() for n in names):
             return WxResponse.failure('群成员名不能为空')
-        names = list(dict.fromkeys(n.strip() for n in names))
+        names = list(dict.fromkeys(n.strip().removeprefix('@').strip() for n in names))
+        if not all(names):
+            return WxResponse.failure('群成员名不能为空')
         response = self._send_by_panel(who, verify, text=text, members=names, uia=self._get_uia())
         if response is not None:
             return response

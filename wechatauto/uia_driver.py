@@ -189,7 +189,14 @@ def _walk_controls(root, max_depth=40, *, deadline=None, preorder=True,
         seen.add(key)
         stats['nodes'] = len(seen)
         yield el, d
-        if d >= max_depth or (prune and prune(el)):
+        if d >= max_depth:
+            continue
+        try:
+            if prune and prune(el):
+                continue
+        except Exception:
+            # 微信可能在读取节点与决定是否展开之间重建该控件。
+            stats['truncated'] = True
             continue
         if deadline is not None and time.monotonic() >= deadline:
             stats['truncated'] = True
@@ -1683,7 +1690,7 @@ class WeChatUIA:
 
     def _right_click_latest_row(self, who: Optional[str] = None) -> Optional[Tuple[int, int]]:
         """打开会话并右键最新一条消息行，返回气泡内右键坐标 (x, y)；失败返回 None。"""
-        if not self.ensure_window():
+        if WxParam.BACKGROUND_SEND or not self.ensure_window():
             return None
         if who and not self.current_chat() == who:
             if not self.open_chat(who):
@@ -1694,6 +1701,10 @@ class WeChatUIA:
         cx, cy = pos
         self._set_cursor(cx, cy)
         rhythm.nap(0.2)
+        hwnd = self._win.NativeWindowHandle
+        if (win32gui.GetForegroundWindow() != hwnd
+                or win32gui.GetAncestor(win32gui.WindowFromPoint(pos), win32con.GA_ROOT) != hwnd):
+            return None
         self._right_click()
         rhythm.nap(1.0)
         return (cx, cy)
@@ -1762,49 +1773,29 @@ class WeChatUIA:
             return False
 
     def recall_last_message(self, who: Optional[str] = None) -> bool:
-        """撤回当前会话最新一条自己发送的消息。
-
-        UIA 方案优先：右键消息行后，主窗口树内 ``mmui::XMenuView`` 已物化
-        菜单项（Name 含「撤回」），直接定位点击；若菜单项为「删除」（消息
-        超过 2 分钟撤回时限）则返回失败。UIA 不可用/未命中时降级到 OCR
-        （全屏识别「撤回」文字定位点击）。两者都失败返回 False。
-        """
-        if WxParam.BACKGROUND_SEND:
+        """只选择本次右键生成的唯一撤回项，不在整个桌面查找同名文字。"""
+        if WxParam.BACKGROUND_SEND or not self.ensure_window():
+            return False
+        if who and self.current_chat() != who and not self.open_chat(who):
+            return False
+        chat = self.current_chat()
+        if not chat or self._win is None or self._uia_find_menu_item('撤回') is not None:
+            return False
+        hwnd, pid = self._win.NativeWindowHandle, self._win.ProcessId
+        if self._bound_pid not in (None, pid) or self._pid_from_hwnd(hwnd) != pid:
             return False
         rhythm.gate('recall')
-        pos = self._right_click_latest_row(who)
-        if pos is None:
+        if self._right_click_latest_row(chat) is None:
             return False
-        # UIA 方案
-        item = self._uia_find_menu_item("撤回")
-        if item is not None:
-            if self._uia_click_menu_item(item):
-                return True
-        # OCR 兜底
-        try:
-            from wechatauto.guia import ScreenOCR
-            import PIL.ImageGrab as IG
-        except Exception:
+        item = self._uia_find_menu_item('撤回')
+        if (item is None or item.ProcessId != pid or self._win.NativeWindowHandle != hwnd
+                or self.current_chat() != chat or self._pid_from_hwnd(hwnd) != pid):
             return False
-        for attempt in range(2):
-            if attempt > 0:
-                cx, cy = pos
-                self._set_cursor(cx, cy)
-                rhythm.nap(0.2)
-                self._right_click()
-                rhythm.nap(1.0)
-            img = IG.grab()
-            res = ScreenOCR.recognize(img)
-            for text, x, y, w, h in res:
-                t = (text or "").replace(" ", "")
-                if "撤回" in t or t == "撤回":
-                    cxx, cyy = rhythm.point((x, y, x + w, y + h))
-                    self._set_cursor(cxx, cyy)
-                    rhythm.nap(0.2)
-                    self._left_click()
-                    rhythm.nap(0.5)
-                    return True
-        return False
+        fg = win32gui.GetForegroundWindow()
+        if fg != hwnd and (not fg or self._pid_from_hwnd(fg) != pid
+                           or win32gui.GetWindow(fg, win32con.GW_OWNER) != hwnd):
+            return False
+        return self._uia_click_menu_item(item)
 
     # ------------------------------------------------------------------ 剪贴板粘贴
     def _set_text(self, ctrl, text: str) -> bool:
