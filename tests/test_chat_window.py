@@ -28,6 +28,10 @@ class ChatWindowTests(unittest.TestCase):
         self.row = SimpleNamespace(AutomationId='session_item_测试', BoundingRectangle=rect)
         self.menu = SimpleNamespace(ClassName='mmui::XMenuView', Name='独立窗口显示',
                                     BoundingRectangle=rect)
+        self.uia._session_row = Mock(return_value=self.row)
+        self.uia._uia_find_menu_item = Mock(return_value=self.menu)
+        self.uia._anchor = Mock(return_value=SimpleNamespace(
+            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=2, Name='测试'))
 
     def test_double_click_off_uses_base_interval(self):
         self.check_double_click('off', 0.100)
@@ -48,8 +52,7 @@ class ChatWindowTests(unittest.TestCase):
 
         # 按住时间和双击总间隔都取该档上限，检查首次按住耗时没有重复计入。
         self.wx._list_top_windows = Mock(side_effect=[[], [], [self.window]])
-        with patch('uiautomation.WalkControl', return_value=[(self.row, 0)]), \
-             patch('time.sleep', sleep), patch('time.perf_counter', lambda: now), \
+        with patch('time.sleep', sleep), patch('time.perf_counter', lambda: now), \
              patch.object(rhythm, 'profile', return_value=rhythm.PROFILES[profile]), \
              patch.object(rhythm._rng, 'uniform', lambda lo, hi: hi), \
              patch('ctypes.windll.user32.mouse_event',
@@ -68,12 +71,18 @@ class ChatWindowTests(unittest.TestCase):
         self.assertEqual(self.wx._open_chat_window('测试'), 2)
         self.uia._set_cursor.assert_not_called()
 
+    def test_duplicate_standalone_windows_are_not_picked_by_enumeration_order(self):
+        self.wx._list_top_windows = Mock(return_value=[self.window, dict(self.window, hwnd=3)])
+        self.uia._anchor.side_effect = lambda h: SimpleNamespace(
+            ClassName='mmui::ChatSingleWindow', NativeWindowHandle=h, Name='测试')
+        self.assertIsNone(self.wx._open_chat_window('测试'))
+        self.uia._set_cursor.assert_not_called()
+
     def test_timeout_still_opens_from_context_menu(self):
         self.wx._list_top_windows = Mock(side_effect=[[], [], [], [self.window]])
         self.uia._right_click = Mock()
         self.uia._left_click = Mock()
-        with patch('uiautomation.WalkControl', side_effect=[[(self.row, 0)], [(self.menu, 0)]]), \
-             patch('time.sleep'), patch('time.time', side_effect=[0, 0, 2, 2, 2]):
+        with patch('time.sleep'), patch('time.time', side_effect=[0, 0, 2, 2, 2]):
             self.assertEqual(self.wx._open_chat_window('测试', timeout=1), 2)
         self.uia._right_click.assert_called_once_with()
         self.assertEqual(self.uia._left_click.call_count, 3)

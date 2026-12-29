@@ -580,10 +580,13 @@ class Chat:
         """
         target = who or self.who
         if isinstance(filepath, (list, tuple)):
-            result = None
+            if not filepath:
+                return WxResponse.failure('文件列表为空')
             for p in filepath:
                 result = self._gui.send_file(p, target)
-            return result or WxResponse.failure('文件列表为空')
+                if not result:
+                    break
+            return result
         return self._gui.send_file(filepath, target)
 
     # -- 读取 -------------------------------------------------------------
@@ -1712,18 +1715,14 @@ class WeChat(Chat, Listener):
             str: 成功时返回会话显示名，失败返回 None
         """
         chat = Chat(who, self._gui, self._db)
-        self._gui.open_chat(chat.who)
-        if self._gui.get_input_box():
-            self._current_chat = chat
-            self.who = chat.who
-            self._wxid = chat._wxid
-            return chat.who
-        self._gui.open_chat(chat.who)
-        if self._gui.get_input_box():
-            self._current_chat = chat
-            self.who = chat.who
-            self._wxid = chat._wxid
-            return chat.who
+        for _ in range(2):
+            if not self._gui.open_chat(chat.who):
+                return None
+            if self._gui.get_input_box():
+                self._current_chat = chat
+                self.who = chat.who
+                self._wxid = chat._wxid
+                return chat.who
         return None
 
     # -- 消息读取（委托给当前打开的会话）----------------------------------
@@ -1806,14 +1805,24 @@ class WeChat(Chat, Listener):
         """
         import time as _t
 
-        # 已开着的独立窗（顶层、非主窗、标题恰为 who）直接复用
-        for w in self._list_top_windows():
-            if w["hwnd"] != self._gui.main_hwnd and w["title"] == who:
-                return w["hwnd"]
-
         uia = self._gui._get_uia()
         if uia is None:
             return None
+        def matching_windows():
+            matches = []
+            for w in self._list_top_windows():
+                h = w['hwnd']
+                if h == self._gui.main_hwnd or w['title'] != who or not w['cls'].startswith('Qt'):
+                    continue
+                root = uia._anchor(h)
+                if (root is not None and root.ClassName == 'mmui::ChatSingleWindow'
+                        and int(root.NativeWindowHandle) == h and root.Name == who):
+                    matches.append(h)
+            return matches
+
+        opened = matching_windows()
+        if opened:
+            return opened[0] if len(opened) == 1 else None
         if not uia.ensure_window():
             return None
         # 先把会话在主窗打开：行被选中/置顶后才接受双击（未激活的行双击偶发无效）
@@ -1824,45 +1833,36 @@ class WeChat(Chat, Listener):
         main = uia._find_main()
         if main is None:
             return None
-        # 会话列表行：aid = session_item_<who>
-        import uiautomation as _uia
-        cell = None
-        for c, _d in _uia.WalkControl(main, maxDepth=20):
-            if (c.AutomationId or "") == f"session_item_{who}":
-                cell = c
-                break
+        cell = uia._session_row(who)
         if cell is None:
             wxlog.debug("独立窗：会话列表里找不到 %r 的行", who)
             return None
         r = cell.BoundingRectangle
         cx = int(r.left + (r.right - r.left) * 0.6)   # 消息预览区，点头像无效
         cy = int((r.top + r.bottom) // 2)
-        before = {w["hwnd"] for w in self._list_top_windows()}
+        if matching_windows():
+            return None
         # 定位、处理渲染层和前后等待只做一次，避免两次单击的等待叠加。
         uia._click_at(cx, cy, double=True)
         deadline = _t.time() + timeout
         while _t.time() < deadline:
-            for w in self._list_top_windows():
-                if w["hwnd"] not in before and w["title"] == who \
-                        and w["cls"].startswith("Qt"):
-                    return w["hwnd"]
+            opened = matching_windows()
+            if opened:
+                return opened[0] if len(opened) == 1 else None
             _t.sleep(0.25)
         # 双击未开窗时，回退到会话行右键菜单的「独立窗口显示」。
-        uia.ensure_materialized(force=True)
-        main = uia._find_main()
-        if main is None:
-            wxlog.debug("独立窗：双击无效且树重物化失败")
+        # 等待期间置顶、未读消息都会让行位置变化，不能复用双击时的坐标。
+        if uia._find_main() is None:
             return None
-        uia._set_cursor(cx, cy)
+        cell = uia._session_row(who)
+        if cell is None:
+            return None
+        r = cell.BoundingRectangle
+        uia._set_cursor(int(r.left + (r.right - r.left) * 0.6), int((r.top + r.bottom) // 2))
         _t.sleep(0.2)
         uia._right_click()
         _t.sleep(1.4)
-        menu_item = None
-        for c, _d in _uia.WalkControl(main, maxDepth=22):
-            if (c.ClassName or "") == "mmui::XMenuView" \
-                    and (c.Name or "").strip() == "独立窗口显示":
-                menu_item = c
-                break
+        menu_item = uia._uia_find_menu_item('独立窗口显示')
         if menu_item is None:
             wxlog.debug("独立窗：右键菜单里没有「独立窗口显示」")
             return None
@@ -1870,10 +1870,9 @@ class WeChat(Chat, Listener):
         uia._click_at(int((mr.left + mr.right) // 2), int((mr.top + mr.bottom) // 2))
         deadline = _t.time() + timeout
         while _t.time() < deadline:
-            for w in self._list_top_windows():
-                if w["hwnd"] not in before and w["title"] == who \
-                        and w["cls"].startswith("Qt"):
-                    return w["hwnd"]
+            opened = matching_windows()
+            if opened:
+                return opened[0] if len(opened) == 1 else None
             _t.sleep(0.25)
         wxlog.debug("独立窗：右键菜单后 %ss 内没出现标题为 %r 的窗口", timeout, who)
         return None

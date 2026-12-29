@@ -59,7 +59,7 @@ from wechatauto.param import WxParam
 # ---------------------------------------------------------------------------
 MAIN_CLASS = "mmui::MainWindow"
 LOGIN_CLASS = "mmui::LoginWindow"
-MAIN_NAMES = ("微信", "Weixin")
+MAIN_NAMES = ("微信", "Weixin", "WeChat")
 LOGIN_BTN_NAMES = ("进入微信", "登录", "进入")
 LOGIN_OUTLINE_CLASS = "mmui::XOutlineButton"
 SEARCH_EDIT_CLASS = "mmui::XValidatorTextEdit"
@@ -103,7 +103,7 @@ MAIN_CLASSES = ("mmui::MainWindow",)
 CHAT_WINDOW_CLASSES = ("mmui::ChatSingleWindow",)
 HISTORY_WINDOW_CLASSES = ("mmui::SearchMsgUniqueChatWindow",)
 LOGIN_CLASSES = ("mmui::LoginWindow",)
-MAIN_NAME_HINTS = ("微信", "Weixin")               # 标题按“包含”匹配（新版可能带未读数）
+MAIN_NAME_HINTS = MAIN_NAMES
 SEARCH_EDIT_CLASSES = ("mmui::XValidatorTextEdit",)
 # 「搜索」输入框在 4.1.15 有三处：左上会话搜索、聊天记录搜索、群成员面板搜索。
 # 只有**会话搜索**能打开会话；后两处都在 ChatDetailView 子树里，误选它们会让
@@ -131,12 +131,8 @@ CHAT_TAB_NAME = "微信"
 
 
 def _title_is_main(title: str) -> bool:
-    """主窗口标题判定：兼容“微信/Weixin”及带后缀（未读数等）的新版标题。"""
-    if not title:
-        return False
-    if title in MAIN_NAMES:
-        return True
-    return any(hint in title for hint in MAIN_NAME_HINTS)
+    """允许主窗标题带未读数，排除标题包含产品名的聊天窗和登录窗。"""
+    return re.sub(r'\s*[(（]\d+\+?[)）]$', '', (title or '').strip()) in MAIN_NAMES
 
 
 def _aid_hit(aid: str, candidates) -> bool:
@@ -169,14 +165,19 @@ def _control_key(control):
     return ('object', id(control))
 
 
-def _find_by(root, pred, max_depth: int = 40, *, deadline=None, preorder=False):
+def _walk_controls(root, max_depth=40, *, deadline=None, preorder=True,
+                   max_nodes=4096, stats=None, prune=None):
     """按 RuntimeId 去重；deadline 限制遍历，不中断单次底层 COM 调用。"""
+    if stats is None:
+        stats = {}
+    stats.update(nodes=0, truncated=False)
     if root is None:
-        return None
+        return
     stack = [(root, 0)]
     seen = set()
     while stack:
-        if deadline is not None and time.monotonic() >= deadline:
+        if len(seen) >= max_nodes or (deadline is not None and time.monotonic() >= deadline):
+            stats['truncated'] = True
             break
         el, d = stack.pop()
         if d > max_depth:
@@ -186,34 +187,133 @@ def _find_by(root, pred, max_depth: int = 40, *, deadline=None, preorder=False):
             wxlog.debug('跳过重复 UIA 节点，避免控件树循环')
             continue
         seen.add(key)
-        try:
-            if pred(el):
-                return el
-        except Exception:
-            pass
-        if d >= max_depth or (deadline is not None and time.monotonic() >= deadline):
+        stats['nodes'] = len(seen)
+        yield el, d
+        if d >= max_depth or (prune and prune(el)):
             continue
+        if deadline is not None and time.monotonic() >= deadline:
+            stats['truncated'] = True
+            break
         try:
             # GetChildren 内部无界读取 NextSibling，必须在同级枚举时也检查循环。
             children = []
             siblings = set()
             child = el.GetFirstChildControl()
             while child is not None:
-                if deadline is not None and time.monotonic() >= deadline:
+                if (len(seen) + len(stack) + len(siblings) >= max_nodes
+                        or (deadline is not None and time.monotonic() >= deadline)):
+                    stats['truncated'] = True
                     break
                 child_key = _control_key(child)
                 if child_key in siblings:
                     wxlog.debug('终止循环的 UIA 兄弟节点枚举')
+                    stats['truncated'] = True
                     break
                 siblings.add(child_key)
                 if child_key not in seen:
                     children.append(child)
                 child = child.GetNextSiblingControl()
-            for k in reversed(children) if preorder else children:
-                stack.append((k, d + 1))
+        except Exception:
+            stats['truncated'] = True
+        for k in reversed(children) if preorder else children:
+            stack.append((k, d + 1))
+
+
+def _find_by(root, pred, max_depth: int = 40, *, deadline=None, preorder=False):
+    for el, _ in _walk_controls(root, max_depth, deadline=deadline, preorder=preorder):
+        try:
+            if pred(el):
+                return el
         except Exception:
             pass
     return None
+
+
+def _leaf_id(c):
+    """仅匹配末段，避免把带父级路径的子控件当成父级。"""
+    return (c.AutomationId or '').rsplit('.', 1)[-1]
+
+
+def _layout(win, *, max_nodes=1500, timeout=3.0, diagnostic=False):
+    """一次遍历配对聊天输入框和发送按钮。跳过消息/会话行，避免逐条读取正文。"""
+    stats, hits, path = {}, {}, []
+    merged = legacy = modern = False
+    panel = None
+    panel_depth = -1
+
+    def record(key, c):
+        hits.setdefault(key, []).append((c, depth, panel))
+
+    def prune(c):
+        return path[-1] in ('mmui::RecyclerListView', 'mmui::XTableView',
+                            'mmui::TimeLineListView')
+
+    for c, depth in _walk_controls(win, deadline=time.monotonic()+timeout,
+                                   max_nodes=max_nodes, stats=stats, prune=prune):
+        del path[depth:]
+        if depth <= panel_depth:
+            panel = None
+            panel_depth = -1
+        try:
+            cls, kind = c.ClassName, c.ControlTypeName
+            path.append(cls)
+            if cls == 'mmui::ChatInputView':
+                modern = True
+                panel, panel_depth = c, depth
+            if cls in ('mmui::SNSContentView', 'mmui::TimeLineListView'):
+                merged = True
+            if cls == 'mmui::SNSWindow':
+                legacy = True
+            if diagnostic:
+                if cls in MAIN_CLASSES:
+                    record('main_window', c)
+                if cls == MAIN_TAB_BAR_CLS:
+                    record('main_tabbar', c)
+                if cls in SNS_LIST_CLASSES or _leaf_id(c) in SNS_LIST_AIDS:
+                    record('sns_list', c)
+                if kind == 'ListControl' and _leaf_id(c) in SESSION_LIST_AIDS:
+                    record('session_list', c)
+                if (kind == 'ListControl' or cls == 'mmui::RecyclerListView') and \
+                        _leaf_id(c) in ('chat_message_list', 'chat_log_message_list'):
+                    record('message_list', c)
+            if kind not in ('EditControl', 'TextControl', 'ButtonControl') or c.IsOffscreen:
+                continue
+            if kind == 'TextControl' and _leaf_id(c) == 'current_chat_name_label':
+                record('chat_title', c)
+            if kind == 'EditControl':
+                if (_leaf_id(c) in CHAT_INPUT_AIDS
+                        and 'leave_message_view' not in (c.AutomationId or '').split('.')):
+                    record('chat_input', c)
+                elif (diagnostic and SEARCH_EDIT_NAME in (c.Name or '')
+                      and not any(p in SEARCH_EDIT_EXCLUDE_ANCESTORS for p in path)):
+                    record('search_box', c)
+            if panel is not None and kind == 'ButtonControl':
+                label = (c.Name or '').strip()
+                if label in ('发送', 'Send'):
+                    record('send_button', c)
+                elif diagnostic:
+                    for prefix, key in (('发送表情', 'emoji'), ('发送文件', 'file'),
+                                        ('发语音', 'voice'), ('发送收藏', 'favorite')):
+                        if label.startswith(prefix):
+                            record(key, c)
+        except Exception:
+            if len(path) == depth:
+                path.append('')
+            stats['truncated'] = True
+
+    anchors = {key: rows[0][0] for key, rows in hits.items() if len(rows) == 1}
+    if win.ClassName in HISTORY_WINDOW_CLASSES:
+        anchors.pop('chat_input', None)
+    if ('chat_input' not in anchors or 'send_button' not in anchors
+            or hits['chat_input'][0][2] is not hits['send_button'][0][2]):
+        anchors.pop('send_button', None)
+    stats.update(modern=modern, merged=merged, legacy=legacy,
+                 ambiguous=any(len(hits.get(k, ())) > 1 for k in
+                               ('chat_input', 'chat_title', 'send_button')),
+                 depths={k: hits[k][0][1] for k in anchors})
+    return anchors, stats
+
+
 DEFAULT_EXE = r"C:\Program Files\Tencent\Weixin\Weixin.exe"
 
 # 搜索结果分区标题（aid 为空且名字命中此集合的才算分区头，其余空 aid 视为建议项）
@@ -478,10 +578,15 @@ class WeChatUIA:
             classes += CHAT_WINDOW_CLASSES + HISTORY_WINDOW_CLASSES
         for h in self._candidate_hwnds():
             c = self._anchor(h)
-            if c is not None and (c.ClassName or "") in classes:
-                if getattr(self, 'hwnd', None) is not None and int(c.NativeWindowHandle) != h:
-                    continue
-                return c
+            try:
+                if c is not None and (c.ClassName or "") in classes:
+                    if getattr(self, 'hwnd', None) is not None and (
+                            int(c.NativeWindowHandle) != h
+                            or getattr(c, 'ProcessId', self._bound_pid) != self._bound_pid):
+                        continue
+                    return c
+            except Exception:
+                continue
         return None
 
     def window_kind(self) -> str:
@@ -583,15 +688,10 @@ class WeChatUIA:
         """当前是否已物化出 mmui 树（即能扫到子控件）。"""
         return self._find_main() is not None
 
-    def describe_layout(self) -> dict:
-        """诊断自检：报告当前微信布局与关键锚点解析情况（新旧版兼容排查）。
-
-        返回 dict：main_class / title / layout(merged|legacy|chat|standalone-chat|history) /
-        anchors{main_window,search_box,session_list,chat_input,main_tabbar,sns_list}。
-        锚点为 None 表示当前窗口没有该控件，需结合布局判断是否失配。
-        """
+    def describe_layout(self, *, max_nodes: int = 1500, timeout: float = 3.0) -> dict:
+        """按锚点报告相对根窗口的深度；truncated 表示预算耗尽或树中途失效。"""
         rep = {"main_class": None, "title": None, "layout": "unknown",
-               "anchors": {}, "wechat_hwnds": self._candidate_hwnds()}
+               "anchors": {}, "depths": {}, "wechat_hwnds": self._candidate_hwnds()}
         w = self._find_main()
         if w is None:
             rep["layout"] = "not-materialized-or-not-running"
@@ -601,36 +701,17 @@ class WeChatUIA:
             rep["title"] = w.Name
         except Exception:
             pass
-        merged = _find_by(w, lambda c: (c.ClassName or "") in ("mmui::SNSContentView",
-                                                              "mmui::TimeLineListView"),
-                          max_depth=30)
-        legacy = _find_by(w, lambda c: (c.ClassName or "") == "mmui::SNSWindow",
-                          max_depth=10)
+        anchors, stats = _layout(w, max_nodes=max_nodes, timeout=timeout, diagnostic=True)
+        rep.update(stats)
         rep["layout"] = ("standalone-chat" if w.ClassName in CHAT_WINDOW_CLASSES
                          else "history" if w.ClassName in HISTORY_WINDOW_CLASSES
-                         else "merged" if merged is not None
-                         else "legacy" if legacy is not None else "chat")
-
-        def _desc(el):
-            if el is None:
-                return None
-            return "%s|%s" % (getattr(el, "ClassName", "") or "",
-                              getattr(el, "AutomationId", "") or "")
-
-        checks = {
-            "main_window": lambda c: (c.ClassName or "") in MAIN_CLASSES,
-            "search_box": lambda c: (c.ControlTypeName == "EditControl"
-                                     and SEARCH_EDIT_NAME in (c.Name or "")),
-            "session_list": lambda c: _aid_hit(getattr(c, "AutomationId", ""),
-                                               SESSION_LIST_AIDS),
-            "chat_input": lambda c: _aid_hit(getattr(c, "AutomationId", ""),
-                                             CHAT_INPUT_AIDS),
-            "main_tabbar": lambda c: (c.ClassName or "") == "mmui::MainTabBar",
-            "sns_list": lambda c: (c.ClassName or "") in SNS_LIST_CLASSES
-                                  or _aid_hit(getattr(c, "AutomationId", ""), SNS_LIST_AIDS),
-        }
-        for name, pred in checks.items():
-            rep["anchors"][name] = _desc(_find_by(w, pred, max_depth=30))
+                         else "merged" if stats["merged"]
+                         else "legacy" if stats["legacy"] else "chat")
+        for key in ('main_window', 'search_box', 'session_list', 'chat_input',
+                    'main_tabbar', 'sns_list', 'message_list', 'chat_title',
+                    'send_button', 'emoji', 'file', 'voice', 'favorite'):
+            el = anchors.get(key)
+            rep["anchors"][key] = (f"{el.ClassName}|{el.AutomationId}" if el else None)
         return rep
 
     def ensure_materialized(self, timeout: float = 6.0, force: bool = False) -> bool:
@@ -923,41 +1004,15 @@ class WeChatUIA:
     @staticmethod
     def _search_button(win):
         """微信 4.1.15 起搜索入口**收起**成一个按钮：Name=「搜索」的 ButtonControl。"""
-        return _find_by(win, lambda c: (c.Name or "").strip() == SEARCH_EDIT_NAME
-                        and "Button" in c.ControlTypeName, max_depth=40)
+        return _find_by(win, lambda c: c.ControlTypeName == "ButtonControl"
+                        and (c.Name or "").strip() == SEARCH_EDIT_NAME
+                        and not c.IsOffscreen and not WeChatUIA._in_chat_scope(c),
+                        deadline=time.monotonic()+2)
 
     def _search_box_present(self, win):
-        """搜索框已经展开时的定位（4.1.13 及以前它常驻）。
-
-        4.1.15 的树里可能同时有三颗 Name='搜索' 的 Edit：
-        左上会话搜索、聊天记录搜索、群成员面板搜索。**必须优先会话搜索框**，
-        否则 open_chat 的词会被打进聊天内搜索里（实测：群信息面板开着时必然踩），
-        然后搜不到任何会话。判据用祖先类名，不靠坐标/版本号。
-        """
-        cands = []
-        try:
-            for c, _d in auto.WalkControl(win, maxDepth=40):
-                try:
-                    if (c.ControlTypeName == "EditControl"
-                            and SEARCH_EDIT_NAME in (c.Name or "")):
-                        cands.append(c)
-                except Exception:
-                    continue
-        except Exception as e:
-            # 微信正在重绘/关窗时，遍历会撞上失效元素（COMError: 元素不可用）。
-            # 已经拿到的候选照常用，后面的 _find_by 兜底也会再试一次。
-            wxlog.debug("遍历搜索框时元素失效：%s", e)
-        if cands:
-            def rank(c):
-                try:
-                    left = c.BoundingRectangle.left
-                except Exception:
-                    left = 1 << 30
-                return (1 if self._in_chat_scope(c) else 0, left)
-            return min(cands, key=rank)
-        # 2) 新旧版兜底：Name 含“搜索”的编辑框（忽略类名变化）
-        return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
-                                        and SEARCH_EDIT_NAME in (c.Name or "")))
+        """只认左侧的会话搜索框，避免把搜索词写进聊天区。"""
+        anchors, stats = _layout(win, diagnostic=True)
+        return None if stats['truncated'] else anchors.get('search_box')
 
     @staticmethod
     def _in_chat_scope(ctrl) -> bool:
@@ -1001,21 +1056,26 @@ class WeChatUIA:
         win = win or self._win
         if win is None or win.ClassName in HISTORY_WINDOW_CLASSES:
             return None
-        # 1) 旧版：aid 短名精确匹配
-        e = win.EditControl(AutomationId=CHAT_INPUT_AID)
-        if e.Exists(1.0, 0.2):
-            return e
-        # 2) 新版：aid 点分路径 → 容错匹配
-        hit = _find_by(win, lambda c: _aid_hit(getattr(c, "AutomationId", ""),
-                                               CHAT_INPUT_AIDS))
-        if hit is not None:
-            return hit
-        # 独立窗只认发送控件的明确锚点，不把其他编辑框当作聊天输入框。
-        if win.ClassName in CHAT_WINDOW_CLASSES:
+        anchors, stats = _layout(win)
+        return None if stats['truncated'] else anchors.get('chat_input')
+
+    def _session_row(self, who: str):
+        """只在当前会话列表里匹配完整会话名或原生标识，不匹配摘要。"""
+        if not who or not self._win or self._win.ClassName not in MAIN_CLASSES:
             return None
-        # 3) 结构兜底：聊天区里可编辑的 Edit（排除搜索框）
-        return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
-                                        and SEARCH_EDIT_NAME not in (c.Name or "")))
+        deadline = time.monotonic() + 2
+        sessions = _find_by(self._win, lambda c: c.ControlTypeName == 'ListControl'
+                            and _leaf_id(c) in SESSION_LIST_AIDS and not c.IsOffscreen,
+                            deadline=deadline)
+        rows, stats = [], {}
+        for c, depth in _walk_controls(sessions, 2, deadline=deadline, stats=stats):
+            if not depth or c.ClassName != 'mmui::ChatSessionCell' or c.IsOffscreen:
+                continue
+            if ((c.Name or '').split('\n', 1)[0].strip() == who
+                    or (c.AutomationId or '').endswith('.session_item_' + who)
+                    or c.AutomationId == 'session_item_' + who):
+                rows.append(c)
+        return rows[0] if len(rows) == 1 and not stats.get('truncated') else None
 
     def current_chat(self) -> Optional[str]:
         if self._win is not None and self._win.ClassName in CHAT_WINDOW_CLASSES:
@@ -1108,15 +1168,26 @@ class WeChatUIA:
         while time.time() < deadline:
             section = None
             raw = []
-            for c in lst.GetChildren():
+            stats = {}
+            for c, depth in _walk_controls(lst, 1, deadline=time.monotonic()+settle,
+                                           stats=stats):
+                if not depth:
+                    continue
                 name = c.Name or ""
                 aid = c.AutomationId or ""
+                head = name.strip()
                 if not aid:
-                    head = name.strip()
                     if head in SECTION_HEADERS:
                         section = head
+                        continue
+                    # 4.2.2.13 的文件传输助手也可能只有“功能”分区和行类名。
+                    if not (section == '功能' and head == keyword.strip() == '文件传输助手'
+                            and c.ClassName == 'mmui::XTableCell'):
+                        continue
+                elif not re.search(r'(?:^|\.)search_item_', aid):
                     continue
-                if not aid.startswith(RESULT_AID_PREFIX):
+                if section in ('聊天记录', '搜索网络结果', '朋友圈', '收藏', '小程序',
+                               '最近使用过的小程序', '视频号'):
                     continue
                 raw.append({
                     "cell": c,
@@ -1124,14 +1195,14 @@ class WeChatUIA:
                     "section": section,
                     "aid": aid,
                 })
+            if stats['truncated']:
+                return []
             if raw:
                 break
             time.sleep(0.2)
 
         kw = keyword.strip()
         matched = [r for r in raw if r["name"] == kw]
-        if not matched:
-            matched = raw[:]
 
         # 最常使用/最近使用中重复出现的同一 aid 去重
         non_freq = {r["aid"] for r in matched
@@ -1174,12 +1245,8 @@ class WeChatUIA:
         """
         if win is None:
             return False
-        return (_find_by(win, lambda c: _aid_hit(getattr(c, "AutomationId", ""),
-                                                 SESSION_LIST_AIDS), max_depth=30)
-                is not None
-                or _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
-                                            and SEARCH_EDIT_NAME in (c.Name or "")),
-                            max_depth=30) is not None)
+        anchors, _ = _layout(win, diagnostic=True)
+        return any(key in anchors for key in ('session_list', 'search_box'))
 
     def back_to_chat_tab(self, settle: float = 1.0, max_clicks: int = 2,
                          require_list: bool = False) -> bool:
@@ -1273,7 +1340,8 @@ class WeChatUIA:
         传入 username/wxid 时自动映射为昵称/备注/微信号再搜索（微信搜索框
         不认 wxid）。搜索框残留会影响命中，每次打开前先清空重试。
         """
-        if not self.ensure_window():
+        self._selection_blocked = False
+        if not keyword or not keyword.strip() or not self.ensure_window():
             return False
         win = self._win
         if win.ClassName in HISTORY_WINDOW_CLASSES:
@@ -1286,6 +1354,8 @@ class WeChatUIA:
             if not matched:
                 wxlog.warning('独立聊天窗口不支持切换到其他会话')
             return matched
+        if index is None and section is None and self.current_chat() == keyword:
+            return True
         # 搜索框只在聊天页渲染：主窗停在朋友圈页、或窄窗口里还开着会话时，搜索框
         # 根本不在树里。这里先把界面带回聊天页（必要时点两次退出会话）。
         if not self.back_to_chat_tab():
@@ -1305,7 +1375,8 @@ class WeChatUIA:
                 # 搜索框优先 SetValue：点击一旦没抢到焦点，Ctrl+V 就会把词打进
                 # 当时聚焦的别的控件里（实测落进过聊天输入框）。
                 if not self._set_text(box, kw):
-                    self._paste_into(box, kw, clear=True)
+                    self._selection_blocked = True
+                    return False
                 rhythm.nap(0.8)
                 got = self._collect_results(kw)
                 if got:
@@ -1320,27 +1391,25 @@ class WeChatUIA:
             return False
 
         if section:
-            filtered = [r for r in results
-                        if (r["section"] or "") == section]
-            if filtered:
-                results = filtered
-        if len(results) > 1 and index is not None:
-            filtered = [r for r in results if r["index"] == index]
-            if filtered:
-                results = filtered
-        elif len(results) > 1:
-            # 有精确名称命中时优先精确命中，否则用第一个
-            exact = [r for r in results if r["name"] == used_kw]
-            if exact:
-                results = exact
+            results = [r for r in results if r["section"] == section]
+        if index is not None:
+            results = [r for r in results if r["index"] == index]
+        if len(results) != 1:
+            self._selection_blocked = True
+            return False
 
         chosen = results[0]
-        self._click_ctrl(chosen["cell"])
-        time.sleep(0.7)
-
-        name = self.current_chat()
-        if name and (name == chosen["name"] or name == used_kw):
-            return True
+        if (chosen['cell'].Name or '').split('\n', 1)[0].strip() != used_kw:
+            self._selection_blocked = True
+            return False
+        if not self._click_ctrl(chosen["cell"]):
+            return False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if self.current_chat() == used_kw:
+                return True
+            time.sleep(0.1)
+        self._selection_blocked = True
         return False
 
     def send_text(self, text: str) -> bool:
@@ -1507,13 +1576,7 @@ class WeChatUIA:
         return bool(item is not None and self._uia_click_menu_item(item))
 
     def _poke_menu_item(self):
-        # 正文也可能包含「拍一拍」；只认绑定窗口内可见的原生菜单项。
-        return _find_by(self._win, lambda c: (c.Name or '').strip() == '拍一拍'
-                        and not c.IsOffscreen
-                        and (c.ClassName == 'mmui::XMenuView'
-                             or (c.ControlTypeName == 'MenuItemControl'
-                                 and _aid_hit(c.AutomationId, ('XMenuItem',)))),
-                        max_depth=12, deadline=time.monotonic() + 0.6)
+        return self._uia_find_menu_item('拍一拍')
 
     @staticmethod
     def _row_content_point(r) -> Tuple[int, int]:
@@ -1589,41 +1652,48 @@ class WeChatUIA:
         rhythm.nap(1.0)
         return (cx, cy)
 
-    def _uia_find_menu_item(self, name_sub: str, max_depth: int = 6):
-        """在主窗口树内查找菜单项控件（UIA 方案）。
-
-        微信 4.x 右键菜单在热激活后物化为 UIA 节点：``mmui::XMenu`` 下挂
-        ``mmui::XMenuView``（Name 即菜单文字）。只遍历主窗口子树，避免
-        触发 Windows UIA 根遍历的系统挂起 bug。返回匹配的控件或 None。
-        """
-        w = self._win
-        if w is None:
-            return None
-        found = [None]
-
-        def walk(c, d=0):
-            if found[0] is not None or d > max_depth:
-                return
+    def _owned_menus(self):
+        """Qt 5.15 可把菜单暴露为单独的顶层窗，必须同时核对所有者和进程。"""
+        hwnd = int(self._win.NativeWindowHandle)
+        pid = self._pid_from_hwnd(hwnd)
+        if not pid or getattr(self, '_bound_pid', None) not in (None, pid):
+            return []
+        menus = []
+        for popup in self._search_popup_hwnds(hwnd, pid):
             try:
-                children = c.GetChildren()
+                if self._pid_from_hwnd(popup) != pid:
+                    continue
+                menu = self._anchor(popup)
+                if (menu is not None and menu.ClassName == 'mmui::XMenu'
+                        and menu.ProcessId == pid and int(menu.NativeWindowHandle) == popup):
+                    menus.append(menu)
             except Exception:
-                return
-            for ch in children:
-                try:
-                    nm = ch.Name or ""
-                    cn = ch.ClassName or ""
-                except Exception:
-                    nm = cn = ""
-                if cn == "mmui::XMenuView" and name_sub in nm:
-                    found[0] = ch
-                    return
-                walk(ch, d + 1)
+                continue
+        return menus
 
-        try:
-            walk(w)
-        except Exception:
+    @staticmethod
+    def _menu_item(root, label, max_depth=32):
+        stats, matches = {}, []
+        for c, _ in _walk_controls(root, max_depth, deadline=time.monotonic()+1,
+                                   stats=stats):
+            try:
+                if (c.ClassName == 'mmui::XMenuView'
+                        or (c.ControlTypeName == 'MenuItemControl' and _leaf_id(c) == 'XMenuItem')):
+                    if ((c.Name or '').strip().rstrip('…').removesuffix('...') == label
+                            and not c.IsOffscreen and getattr(c, 'IsEnabled', True)):
+                        matches.append(c)
+            except Exception:
+                return None
+        return matches[0] if len(matches) == 1 and not stats['truncated'] else None
+
+    def _uia_find_menu_item(self, name_sub: str, max_depth: int = 32):
+        """只接受所属菜单中唯一可见的精确项，不按正文或菜单子串点击。"""
+        if self._win is None:
             return None
-        return found[0]
+        menus = self._owned_menus()
+        if len(menus) > 1:
+            return None
+        return self._menu_item(menus[0] if menus else self._win, name_sub, max_depth)
 
     def _uia_click_menu_item(self, ctrl) -> bool:
         """通过 UIA Invoke/LegacyIAccessible 或鼠标点击菜单项控件。"""
@@ -1777,33 +1847,20 @@ class WeChatUIA:
 
     # ------------------------------------------------------------------ 消息列表定位
     def _message_list(self, win=None):
-        """定位当前会话的消息列表控件（RecyclerListView / chat_message_list）。"""
+        """记录窗和会话页分开匹配，列表类名变化时以末段 ID 为准。"""
         win = win or self._win
         if win is None:
             return None
-        # 记录窗和聊天窗使用不同 aid；优先明确锚点，避免拿到其他虚拟列表。
-        hit = _find_by(win, lambda c: c.ClassName == 'mmui::RecyclerListView'
-                       and _aid_hit(getattr(c, 'AutomationId', ''),
-                                    ('chat_message_list', 'chat_log_message_list')))
-        if hit is not None:
-            return hit
-
-        def walk(c, d=0):
-            if d > 15:
-                return None
-            for ch in c.GetChildren():
-                try:
-                    cn = ch.ClassName or ""
-                except Exception:
-                    continue
-                if cn == "mmui::RecyclerListView":
-                    return ch
-                r = walk(ch, d + 1)
-                if r is not None:
-                    return r
-            return None
-
-        return walk(win)
+        wanted = ('chat_log_message_list' if win.ClassName in HISTORY_WINDOW_CLASSES
+                  else 'chat_message_list')
+        fallback = []
+        for c, _ in _walk_controls(win, deadline=time.monotonic()+2):
+            if c.ClassName == 'mmui::RecyclerListView' or c.ControlTypeName == 'ListControl':
+                if _leaf_id(c) == wanted:
+                    return c
+                if c.ClassName == 'mmui::RecyclerListView' and not c.AutomationId:
+                    fallback.append(c)
+        return fallback[0] if len(fallback) == 1 else None
 
     def scroll_message_list_to_bottom(self, max_rounds: int = 20) -> bool:
         """把消息列表滚回最底部（最新消息），返回列表是否发生过回滚。
@@ -1931,26 +1988,18 @@ class WeChatUIA:
         return None
 
     # ------------------------------------------------------------------ 调试
-    def dump(self, max_depth: int = 16, max_nodes: int = 1500):
-        """打印主窗口 UIA 树（控件名失效时重新勘察）。"""
-        if not self.ensure_window():
+    def dump(self, max_depth: int = 32, max_nodes: int = 1500, *,
+             timeout: float = 5.0, redact: bool = False):
+        """打印当前窗口子树。根深度为 0，redact=True 时省略名称和 ID。"""
+        win = self._find_main()
+        if win is None:
             print("UIA 树不可用")
             return
-        win = self._win
-        cnt = [0]
-
-        def walk(c, d=0):
-            if d > max_depth or cnt[0] > max_nodes:
-                return
-            for k in c.GetChildren():
-                if cnt[0] > max_nodes:
-                    break
-                cnt[0] += 1
+        for c, depth in _walk_controls(win, max_depth, max_nodes=max_nodes+1,
+                                       deadline=time.monotonic()+timeout):
+            if depth:
                 try:
-                    print("  " * d + f"{k.ControlTypeName} class={k.ClassName!r} "
-                          f"name={(k.Name or '')[:30]!r} aid={k.AutomationId!r}")
+                    extra = '' if redact else f" name={(c.Name or '')[:30]!r} aid={c.AutomationId!r}"
+                    print("  " * (depth-1) + f"{c.ControlTypeName} class={c.ClassName!r}{extra}")
                 except Exception:
                     continue
-                walk(k, d + 1)
-
-        walk(win)

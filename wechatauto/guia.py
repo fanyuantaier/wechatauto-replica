@@ -1605,6 +1605,8 @@ class WeChatGUI:
             if uia.open_chat(name):
                 self._current_chat = name
                 return True
+            if getattr(uia, '_selection_blocked', False) is True:
+                return False
         if kind in ('chat', 'history'):
             return False
         if not self.ensure_visible():
