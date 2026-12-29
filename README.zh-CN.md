@@ -1083,9 +1083,9 @@ def on_msg(msg, listener):
 
 | 方法 | 说明 |
 | ---- | ---- |
-| `send_msg(text, who, verify)` | 文本发送（OCR 定位 + 剪贴板粘贴） |
-| `send_file(path, who, verify)` | 文件（CF_HDROP 粘贴 + 回车） |
-| `send_image(path, who, verify)` | 图片（同上） |
+| `send_msg(text, who, verify)` | 文本发送，新版 UIA 发送前完整回读 |
+| `send_file(path, who, verify)` | 前台发送文件或 GIF |
+| `send_image(path, who, verify)` | 前台发送图片 |
 | `reply_msg(text, who, verify)` | 回复最近消息（悬停 + OCR 回复入口） |
 | `at_member(member, text, who, verify)` | 群聊 @ 成员 |
 | `open_chat / focus_input / bring_to_front` | 基础操作 |
@@ -1118,28 +1118,19 @@ def on_msg(msg, listener):
 
 ---
 
-## 六、发送消息（坐标 + OCR）
+## 六、发送消息
 
-微信 4.1.12+ 聊天界面自绘渲染、无无障碍节点，发送走
-「屏幕坐标 + 本地 OCR」（`wechatauto/guia.py`）：
+Windows 微信 4.2.2.13 的聊天控件位于较深的 UIA 子树中。新版发送区会核对窗口归属、
+会话标题、输入框和同一面板内的发送按钮，确认原有草稿为空，写入后完整回读再提交。
+旧版界面在前台仍可使用坐标和 OCR 路径。
 
-1. **多特征兜底定位**主窗口（类名 `Qt51514QWindowIcon` 只是「软条件」，
-   联合标题 / 进程名 `weixin.exe` / 可见 / 大尺寸评分，Qt 升级改名也不
-   失效），再按前缀 `MMUIRenderSubWindow` 找渲染子窗口（兼容
-   `MMUIRenderSubWindowHW` / `MMUIRenderSubWindow` 等不同版本类名；
-   找不到时回退用主窗口矩形计算坐标）；
-2. 布局用渲染子窗口相对坐标描述，运行时换算为屏幕绝对坐标；首次运行自动
-   校准（OCR 检测「搜索/发送」锚点实测比例），保存到
-   `~/.wechatauto/layout-<机器>.json`，之后自动加载、布局漂移自动重校准；
-3. OCR 识别会话列表点击目标（失败走搜索框；生僻字/小字号会话名自动放大
-   3 倍 + 多轮投票重扫，搜索回退只点联系人、自动排除群聊与群成员预览行）；
-4. 扫描输入框白色区定位并聚焦；
-5. 文字以「剪贴板 + Ctrl+V」输入（避免中文输入法拦截），失败回退拼音组合；
-6. OCR 定位「发送」按钮（找不到回退回车键）；
-7. `verify=True` 时用 `WeChatDB` 读回确认。
+- **后台文字**需要在创建 `WeChatGUI` 前设置 `WxParam.BACKGROUND_SEND = True`。
+  只操作已打开的会话，需要桌面已解锁、UIA 控件可用。可最小化到任务栏，不能隐藏到托盘。
+- **图片、GIF、文件和菜单操作**请用默认前台模式。4.2.2.13 处理附件粘贴时可能抢焦点，
+  后台会直接返回失败，不会尝试粘贴或切换到前台发送。
+- **发送确认**可用 `verify=True` 请求目标会话的新增记录。结果未确认时先检查会话，避免重复投递。
 
-文件/图片通过 **CF_HDROP 剪贴板 + Ctrl+V** 插入草稿再回车发送，绕开自绘
-「+ 菜单」定位；回复/艾特分别走悬停 OCR 工具栏与成员弹层 OCR。
+[使用指南第五节](GUIDE.md#5-发送消息--sending-messages)提供了后台文字示例和脱敏诊断方法。
 
 ```python
 from wechatauto.guia import quick_send, quick_send_file
