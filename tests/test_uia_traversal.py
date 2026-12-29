@@ -3,13 +3,15 @@ import io
 import sys
 import time
 import unittest
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wechatauto.uia_driver import WeChatUIA, _find_by, _title_is_main
-from wechatauto.param import WxResponse
+from wechatauto.guia import WeChatGUI
+from wechatauto.param import WxParam, WxResponse
 from wechatauto.wx import Chat, WeChat, _find_descendant
 
 
@@ -188,7 +190,7 @@ class SearchScopeTests(unittest.TestCase):
         self.assertIsNone(self.engine._uia_find_menu_item('引用'))
 
 
-class ChatLayoutTests(unittest.TestCase):
+class ChatTree(unittest.TestCase):
     """4.2.2.13 的关键层级，省略非关键面板，不使用聊天样本。"""
     def setUp(self):
         self.edit = Node(18, cls='mmui::ChatInputField', aid='chat.chat_input_field',
@@ -213,6 +215,8 @@ class ChatLayoutTests(unittest.TestCase):
         self.u._find_main = Mock(return_value=self.main)
         self.u.ensure_window = Mock(return_value=True)
 
+
+class ChatLayoutTests(ChatTree):
     def test_deep_dump_diagnostics_and_node_budget(self):
         out = io.StringIO()
         with patch('sys.stdout', out):
@@ -283,6 +287,354 @@ class ChatLayoutTests(unittest.TestCase):
             for kwargs in ({}, {'index': 9}, {'section': '群聊'}):
                 self.assertFalse(self.u.open_chat(keyword, **kwargs))
                 self.u._click_ctrl.assert_not_called()
+
+
+class BackgroundTests(ChatTree):
+    def setUp(self):
+        super().setUp()
+        self.writes, self.clicks = [], []
+        self.value = SimpleNamespace(Value='', IsReadOnly=False, SetValue=Mock())
+        self.edit.GetValuePattern = lambda: self.value
+        self.edit.GetLegacyIAccessiblePattern = lambda: self.legacy
+        self.legacy = SimpleNamespace(SetValue=self.write, Value='')
+        for c in (self.main, self.edit, self.button):
+            c.ProcessId = 202
+            c.BoundingRectangle = SimpleNamespace(left=60, right=100, top=50, bottom=80)
+        self.u._pid_from_hwnd = lambda h: 202 if h == 22 else 101
+        self.u._search_popup_hwnds = Mock(return_value=[])
+        self.gui = object.__new__(WeChatGUI)
+        self.gui.main_hwnd, self.gui.pid = 22, 202
+        self.gui._get_uia = self.gui.ensure_visible = self.gui.input_text = Mock(
+            side_effect=AssertionError('后台发送禁止置前、OCR 及键盘回退'))
+        self.gui._get_pid = self.u._pid_from_hwnd
+        self.gui._current_chat = self.edit.Name
+        self.gui._last_input_box = (0, 0, 10, 10)
+        for p in (patch.object(WxParam, 'BACKGROUND_SEND', True, create=True),
+                  patch('wechatauto.uia_driver.WeChatUIA', return_value=self.u),
+                  patch('wechatauto._uia_send.win32api.GetLastInputInfo', return_value=1),
+                  patch('wechatauto.rhythm.gate'), patch('time.sleep')):
+            p.start()
+            self.addCleanup(p.stop)
+        windows = patch('wechatauto._uia_send.gui')
+        self.windows = windows.start()
+        self.addCleanup(windows.stop)
+        self.windows.IsWindowVisible.return_value = self.windows.IsWindowEnabled.return_value = True
+        self.windows.IsIconic.return_value = False
+        self.windows.GetForegroundWindow.return_value = 11
+        self.windows.GetClientRect.return_value = (0, 0, 200, 200)
+        self.windows.ScreenToClient.side_effect = lambda h, pt: pt
+        self.windows.PostMessage.side_effect = self.post
+        self.windows.GetWindowLong.return_value = 0
+        self.windows.GetWindow.return_value = 22
+        self.clock = 0
+        def tick():
+            self.clock += .001
+            return self.clock
+        p = patch('time.monotonic', tick)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write(self, text):
+        self.writes.append(text)
+        self.value.Value = self.legacy.Value = text
+        self.button.IsEnabled = bool(text)
+
+    def post(self, hwnd, msg, key, coords):
+        if msg == 0x202:
+            self.clicks.append(hwnd)
+            self.value.Value = self.legacy.Value = ''
+            self.button.IsEnabled = False
+
+    def send(self, text='文字🐋\n𠮷'):
+        return self.gui.send_msg(text, self.title.Name)
+
+    def test_unicode_is_written_whole_and_sent_once_without_foreground_or_enter(self):
+        self.assertTrue(self.send())
+        self.assertEqual(self.writes, ['文字🐋\n𠮷'])
+        self.assertEqual(self.clicks, [22])
+        self.value.SetValue.assert_not_called()
+        self.u.ensure_window.assert_not_called()
+        self.assertEqual(self.value.Value, '')
+
+    def test_background_rejects_media_and_menus_before_any_side_effect(self):
+        self.gui._send_watermark = Mock()
+        with patch('wechatauto._uia_send.file_drop') as drop:
+            for method in (self.gui.send_image, self.gui.send_file,
+                           self.gui.quote_msg, self.gui.reply_msg):
+                result = method(__file__, self.title.Name, verify=True)
+                self.assertFalse(result)
+                self.assertIn('前台', result['message'])
+            self.assertFalse(self.gui.at_member('成员', '正文', verify=True))
+        self.gui._send_watermark.assert_not_called()
+        self.gui._get_uia.assert_not_called()
+        self.windows.ShowWindow.assert_not_called()
+        self.windows.PostMessage.assert_not_called()
+        drop.assert_not_called()
+
+    def test_foreground_file_requires_one_new_owned_menu_and_one_object(self):
+        from wechatauto._uia_send import send
+        self.windows.GetForegroundWindow.return_value = 22
+        self.u._pid_from_hwnd = lambda h: 202 if h in (22, 23) else 101
+        item = Node(29, aid='menu.XMenuItem', kind='MenuItemControl', name='粘贴', hwnd=23)
+        item.ProcessId, item.BoundingRectangle = 202, self.edit.BoundingRectangle
+        menu = Node(28, cls='mmui::XMenu', hwnd=23, children=[item])
+        self.u._owned_menus = Mock(return_value=[])
+        def post(hwnd, msg, key, coords):
+            if msg == 0x205:
+                self.u._owned_menus.return_value = [menu]
+            elif hwnd == 23 and msg == 0x202:
+                self.u._owned_menus.return_value = []
+                self.write('\ufffc')
+            else:
+                self.post(hwnd, msg, key, coords)
+        self.windows.PostMessage.side_effect = post
+        with patch('wechatauto._uia_send.file_drop') as drop:
+            self.assertTrue(send(self.u, self.title.Name, path=__file__), self.u._send_error)
+            self.assertEqual(self.writes, ['\ufffc'])
+            self.assertEqual(self.clicks, [22])
+            self.u._owned_menus.return_value = [menu]
+            self.assertFalse(send(self.u, self.title.Name, path=__file__))
+            drop.assert_called_once()
+            self.assertEqual(self.clicks, [22])
+
+    def test_missing_watermark_does_not_authorize_matching_an_old_row(self):
+        self.gui._send_watermark = Mock(return_value=None)
+        self.gui._wait_landed = Mock(return_value=True)
+        self.assertFalse(self.gui.send_msg('测试', self.edit.Name, verify=True))
+        self.gui._wait_landed.assert_not_called()
+        self.assertLessEqual(len(self.clicks), 1)
+
+    def test_background_chatwith_only_confirms_the_open_panel(self):
+        wx = object.__new__(WeChat)
+        wx._gui, wx._db = self.gui, Mock()
+        self.gui.get_input_box = Mock(side_effect=AssertionError('不能调用截图定位'))
+        self.u._click_ctrl = Mock()
+        with patch('wechatauto.wx._resolve_wxid', return_value='peer'):
+            self.assertEqual(wx.ChatWith(self.title.Name), self.title.Name)
+            self.assertIsNone(wx.ChatWith('另一会话'))
+        self.u.ensure_window.assert_not_called()
+        self.u._click_ctrl.assert_not_called()
+        self.windows.PostMessage.assert_not_called()
+        self.gui._get_uia.assert_not_called()
+
+    def test_background_public_actions_stop_before_opening_any_foreground_menu(self):
+        wx = object.__new__(WeChat)
+        wx._gui, wx.who = self.gui, self.edit.Name
+        wx._forward = wx._labels = Mock(side_effect=AssertionError('不能打开选人窗口'))
+        for action, args in ((wx.VoiceCall, ()), (wx.Poke, ()), (wx.RecallLastMessage, ()),
+                             (wx.SendToLabel, ('内容', '标签')), (wx.ForwardToLabel, ('标签',)),
+                             (wx.ForwardMessage, ('甲',)), (wx.ForwardFavorite, ('乙',))):
+            with self.subTest(action=action.__name__):
+                result = action(*args)
+                self.assertFalse(result)
+                self.assertIn('前台', result['message'])
+        self.gui._get_uia.assert_not_called()
+
+    def test_foreground_rechecks_who_after_ensuring_the_window(self):
+        WxParam.BACKGROUND_SEND = False
+        self.windows.GetForegroundWindow.return_value = 22
+        wanted = self.title.Name
+        def switch():
+            self.edit.Name = self.title.Name = '另一会话'
+            return True
+        self.u.ensure_window.side_effect = switch
+        self.u.open_chat = Mock(return_value=False)
+        self.assertFalse(self.u.send_text_to('测试', wanted))
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.clicks, [])
+
+    def test_existing_draft_missing_readback_or_wrong_title_prevents_any_write(self):
+        for value in ('用户草稿', '\ufffc', ' ', None):
+            self.value.Value = self.legacy.Value = value
+            self.assertFalse(self.send())
+            self.assertEqual(self.value.Value, value)
+        self.value.Value = self.legacy.Value = ''
+        self.title.Name = '另一会话'
+        self.assertFalse(self.gui.send_msg('测试', self.edit.Name))
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.clicks, [])
+
+    def test_pid_change_hidden_tray_and_foreground_takeover_are_rejected(self):
+        self.gui.pid = 101
+        self.assertFalse(self.send())
+        self.gui.pid = 202
+        self.windows.IsWindowVisible.return_value = False
+        self.assertFalse(self.send())
+        self.windows.IsWindowVisible.return_value = True
+        self.windows.GetForegroundWindow.return_value = 22
+        self.assertFalse(self.send())
+        self.windows.ShowWindow.assert_not_called()
+        self.assertEqual(self.writes, [])
+
+    def test_changed_draft_is_never_erased_or_submitted(self):
+        self.legacy.SetValue = lambda text: self.write(text + '用户补充')
+        self.assertFalse(self.send())
+        self.assertEqual(self.writes, ['文字🐋\n𠮷用户补充'])
+        self.assertEqual(self.clicks, [])
+
+    def test_unconfirmed_click_rolls_back_only_owned_draft_without_resend(self):
+        self.windows.PostMessage.side_effect = lambda h, msg, *a: (
+            self.clicks.append(h) if msg == 0x202 else None)
+        with patch('wechatauto._uia_send.WAIT_CLEAR', .01):
+            self.assertFalse(self.send())
+        self.assertEqual(self.writes, ['文字🐋\n𠮷', ''])
+        self.assertEqual(self.clicks, [22])
+        self.assertEqual(self.value.Value, '')
+
+    def test_delayed_input_and_disabled_button_are_polled_not_retyped(self):
+        def stage(text):
+            self.write(text)
+            self.value.Value = ''
+            self.button.IsEnabled = False
+        self.legacy.SetValue = stage
+        def advance(_):
+            if not self.writes or self.clicks:
+                return
+            if not self.value.Value:
+                self.value.Value = self.legacy.Value
+            else:
+                self.button.IsEnabled = True
+        with patch('time.sleep', side_effect=advance):
+            self.assertTrue(self.send())
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.clicks, [22])
+
+    def test_stale_editor_does_not_authorize_clearing_a_new_control(self):
+        def replace(text):
+            self.write(text)
+            self.edit.identity = 701
+        self.legacy.SetValue = replace
+        self.assertFalse(self.send())
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.clicks, [])
+
+    def test_minimize_restore_does_not_activate_and_verify_timeout_cannot_resubmit(self):
+        self.windows.IsIconic.side_effect = lambda h: not self.windows.ShowWindow.called
+        self.gui._send_watermark = Mock(return_value={'seq': 1})
+        self.gui._wait_landed = Mock(return_value=False)
+        result = self.gui.send_msg('测试', self.edit.Name, verify=True)
+        self.assertFalse(result)
+        self.assertEqual(self.clicks, [22])
+        self.assertEqual([a.args for a in self.windows.ShowWindow.call_args_list],
+                         [(22, 4), (22, 7)])
+
+    def test_truncated_readback_never_meets_a_similarity_threshold(self):
+        self.legacy.SetValue = lambda text: self.write(text.replace('🐋', ''))
+        with patch('wechatauto._uia_send.WAIT_READY', .01):
+            self.assertFalse(self.send())
+        self.assertEqual(self.clicks, [])
+
+    def test_failed_write_after_setvalue_is_recovered_once(self):
+        def fail(text):
+            self.write(text)
+            if text:
+                raise RuntimeError('控件已写入但应答失败')
+        self.legacy.SetValue = fail
+        self.assertFalse(self.send())
+        self.assertEqual(self.writes, ['文字🐋\n𠮷', ''])
+        self.assertEqual(self.clicks, [])
+
+
+class ClipboardTests(unittest.TestCase):
+    def setUp(self):
+        from wechatauto import _file_drop as drop
+        self.drop = drop
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.cb = cb = stack.enter_context(patch.object(drop, 'cb'))
+        self.gui = stack.enter_context(patch.object(drop, 'gui'))
+        self.lib = stack.enter_context(patch.object(drop.ctypes, 'WinDLL')).return_value
+        stack.enter_context(patch.object(drop.win32api, 'GetModuleHandle', return_value=1))
+        self.gui.CreateWindow.return_value = cb.GetClipboardOwner.return_value = 22
+        cb.GetClipboardSequenceNumber.return_value = 27
+        cb.GetClipboardData.return_value = (str(Path(__file__).resolve()),)
+        cb.RegisterClipboardFormat.return_value = 0xc001
+        cb.EnumClipboardFormats.side_effect = [drop.wc.CF_UNICODETEXT, 0]
+        cb.GetClipboardDataHandle.return_value = 42
+        cb.error = OSError
+        self.lib.GlobalSize.return_value = 10
+        self.lib.OleDuplicateData.return_value = 43
+
+    def test_exception_restores_all_owned_formats(self):
+        with self.assertRaises(RuntimeError), self.drop.file_drop(__file__) as verify:
+            verify()
+            raise RuntimeError('菜单已关闭')
+        self.cb.SetClipboardData.assert_called_with(self.drop.wc.CF_UNICODETEXT, 43)
+        self.lib.GlobalFree.assert_not_called()
+        self.gui.DestroyWindow.assert_called_once_with(22)
+
+    def test_new_user_copy_is_never_overwritten(self):
+        with self.drop.file_drop(__file__) as verify:
+            self.cb.GetClipboardSequenceNumber.return_value = 28
+            with self.assertRaises(self.drop.ClipboardError):
+                verify()
+        self.cb.EmptyClipboard.assert_called_once()
+        self.lib.GlobalFree.assert_called_once_with(43)
+
+    def test_unsupported_or_busy_clipboard_is_left_intact(self):
+        self.cb.EnumClipboardFormats.side_effect = [self.drop.wc.CF_BITMAP, 0]
+        with self.assertRaises(self.drop.ClipboardError), self.drop.file_drop(__file__):
+            self.fail('不能粘贴')
+        self.cb.OpenClipboard.side_effect = OSError()
+        with patch('time.monotonic', side_effect=[0, 1]), \
+                self.assertRaises(self.drop.ClipboardError), self.drop.file_drop(__file__):
+            self.fail('不能粘贴')
+        self.cb.EmptyClipboard.assert_not_called()
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.gui = object.__new__(WeChatGUI)
+        self.db = Mock()
+        self.gui._get_db = lambda: self.db
+        self.db.get_self_info.return_value = {'username': 'self'}
+        self.db.search_contact.return_value = [{'username':'room'}]
+        self.row = dict(sort_seq=9, local_id=2, sender_id=7,
+                        sender_username='self', content='测试', type='文本')
+        self.db.get_messages.return_value = self.db.get_new_messages.return_value = [self.row]
+        self.before = {'username': 'room', 'seq': 9, 'ids': {(9, 1)}}
+
+    def test_text_sender_uses_resolved_account_even_when_local_numbers_differ(self):
+        self.assertTrue(self.gui._verify_sent('测试', 'room', after=self.before))
+        self.row.update(sender_id=2, sender_username='other')
+        self.assertFalse(self.gui._verify_sent('测试', 'room', after=self.before))
+
+    def test_fuzzy_or_ambiguous_contact_is_never_a_receipt(self):
+        hits = [dict(username='one', remark='同学家人'), dict(username='two', remark='同学')]
+        self.db.search_contact.return_value = hits
+        self.assertEqual(self.gui._verify_usernames('同学'), ['two'])
+        hits[0]['remark'] = '同学'
+        self.assertIsNone(self.gui._send_watermark('同学'))
+        self.assertIsNone(self.gui._send_watermark('同'))
+        self.assertEqual(self.gui._verify_usernames('文件传输助手'), ['filehelper'])
+
+    def test_watermark_covers_all_rows_in_attachment_window_and_empty_chat(self):
+        rows = [dict(self.row, type='图片', local_id=i) for i in range(8)]
+        self.db.get_messages.side_effect = lambda who, limit: rows[:limit]
+        before = self.gui._send_watermark('room')
+        with patch('time.time', side_effect=[0, 0, 99]), patch('time.sleep'):
+            self.assertFalse(self.gui._verify_attachment_sent('old.png', 'room', before))
+        rows.clear()
+        self.assertEqual(self.gui._send_watermark('room'),
+                         {'username': 'room', 'seq': 0, 'ids': set()})
+        self.db.get_messages.side_effect = OSError()
+        self.assertIsNone(self.gui._send_watermark('room'))
+
+    def test_gif_can_land_as_sticker_but_old_rows_and_other_senders_do_not_confirm(self):
+        self.row.update(type='动画表情')
+        def verify(name):
+            with patch('time.time', side_effect=[0, 0, 99]), patch('time.sleep'):
+                return self.gui._verify_attachment_sent(name, 'room', self.before)
+        self.assertTrue(verify('test.GIF'))
+        self.assertFalse(verify('test.png'))
+        self.row.update(sender_username='other')
+        self.assertFalse(verify('test.gif'))
+        self.row.update(sender_username='self', local_id=1)
+        self.assertFalse(verify('test.gif'))
+        self.row.update(type='图片', local_id=2, sort_seq=8)
+        self.assertFalse(verify('test.gif'))
+        self.row.update(sort_seq=10)
+        self.assertTrue(verify('test.png'))
 
 
 class DispatchTests(unittest.TestCase):

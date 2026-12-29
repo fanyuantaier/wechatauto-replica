@@ -199,6 +199,8 @@ NAME_COL_MIN_RATIO = 0.25
 PROCESS_NAME = 'weixin.exe'              # 微信进程名（小写）
 MIN_WINDOW_SIZE = 800                    # 主窗口最小边长（像素），小于此视为非主窗
 MAIN_TITLE_KEYWORDS = ('微信', 'Weixin', 'WeChat')
+# 水位和回读使用相同的窗口，避免同一 sort_seq 的旧行落在水位范围外。
+_RECEIPT_ROWS = 16
 
 # 布局校准配置目录：~/.wechatauto/layout-<机器标识>.json
 LAYOUT_CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.wechatauto')
@@ -543,7 +545,7 @@ class WeChatGUI:
         # 没有配置则自动校准一次（OCR 可用时），实现「跑一次永久兼容」。
         if not calibrate:
             calibrate = not self._load_layout()
-        if calibrate:
+        if calibrate and not WxParam.BACKGROUND_SEND:
             self.calibrate_layout()
         wxlog.info(
             f'WeChatGUI 初始化成功：hwnd={self.main_hwnd}, '
@@ -1592,6 +1594,13 @@ class WeChatGUI:
         known = getattr(self, '_uia_window_kind', None)
         return known[1] if known and known[0] == hwnd else 'unknown'
 
+    def _background_driver(self):
+        from .uia_driver import WeChatUIA
+        if not self.main_hwnd or not self.pid or self._get_pid(self.main_hwnd) != self.pid:
+            return None
+        uia = WeChatUIA(hwnd=self.main_hwnd)
+        return uia if uia._bound_pid == self.pid else None
+
     def open_chat(self, name: str, exact: bool = False) -> bool:
         """打开指定会话的聊天窗口（优先 UIA，其次 OCR 侧栏/搜索）。
 
@@ -1599,6 +1608,10 @@ class WeChatGUI:
         打开独立聊天窗口（标题“昵称与X的聊天记录”）。本方法两条路都处理，
         打开后把 GUI 操作目标切到对应窗口，并验证会话真正打开。
         """
+        if WxParam.BACKGROUND_SEND:
+            from ._uia_send import background_ready
+            uia = self._background_driver()
+            return uia is not None and background_ready(uia, name)
         uia = self._get_uia()
         kind = self._window_kind(uia)
         if uia is not None:
@@ -2113,6 +2126,42 @@ class WeChatGUI:
                 return True
         return False
 
+    def _send_by_panel(self, who, verify, *, text=None, path=None, uia=None):
+        """显式后台模式不经过会置前窗口的 _get_uia/ensure_visible。"""
+        from .uia_driver import WeChatUIA
+        from ._uia_send import send
+
+        background = WxParam.BACKGROUND_SEND
+        if background:
+            uia = self._background_driver()
+            if uia is None:
+                return WxResponse.failure('绑定的微信进程已变化')
+        elif not isinstance(uia, WeChatUIA) or getattr(uia, '_win', None) is None:
+            return None
+
+        mark = None
+
+        def before_send(target):
+            nonlocal mark
+            mark = self._send_watermark(who or target)
+
+        sent = send(uia, who, text=text, path=path, background=background,
+                    before_send=before_send if verify else None)
+        if sent is None:
+            return None
+        self._send_attempted = uia._send_attempted
+        data = {'path': path} if path else {'content': text}
+        if not sent:
+            return WxResponse.failure(uia._send_error, data=data)
+        if verify:
+            landed = mark is not None and (
+                self._verify_attachment_sent(path, who, mark) if path
+                else self._wait_landed(text, who, mark))
+            if not landed:
+                return WxResponse.failure('消息已提交，但数据库未确认，不再自动重试', data=data)
+        return WxResponse.success('消息已发送并确认' if verify else '消息已提交，输入框已清空',
+                                  data=data)
+
     def send_msg(self, text: str, who: Optional[str] = None,
                  verify: bool = False) -> WxResponse:
         """发送一条文本消息。
@@ -2128,7 +2177,10 @@ class WeChatGUI:
         打开会话和输入阶段允许在 75s 内重试；提交发送后只等待确认，
         结果不确定时明确失败，不重新投递同一条消息。
         """
-        uia = self._get_uia()
+        uia = None if WxParam.BACKGROUND_SEND else self._get_uia()
+        response = self._send_by_panel(who, verify, text=text, uia=uia)
+        if response is not None:
+            return response
         kind = self._window_kind(uia)
         if kind == 'history':
             return WxResponse.failure('聊天记录窗口不支持发送消息，请绑定聊天窗口')
@@ -2155,6 +2207,8 @@ class WeChatGUI:
             already = (not who) or uia.current_chat() == who
             if already or uia.open_chat(who):
                 sent = uia.send_text(text)
+                if not sent and isinstance(getattr(uia, '_send_error', None), str) and uia._send_error:
+                    return WxResponse.failure(uia._send_error, data={'content': text})
                 if (kind != 'chat' and not sent
                         and not getattr(uia, '_send_attempted', False) and already):
                     # current_chat 读的是常驻控件：主窗切到朋友圈页以后，它照样
@@ -2170,11 +2224,13 @@ class WeChatGUI:
                 if sent:
                     if not verify:
                         return WxResponse.success(f'消息已发送：{text}', data={'content': text})
-                    if self._wait_landed(text, who, mark):
+                    if mark is not None and self._wait_landed(text, who, mark):
                         return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
                     return WxResponse.failure(
                         '消息已操作发送，但数据库未确认（等了 %gs）'
                         % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
+            if getattr(uia, '_selection_blocked', False) is True:
+                return WxResponse.failure('目标会话不明确，未尝试坐标回退')
         if kind == 'chat':
             return WxResponse.failure('独立聊天窗口 UIA 发送失败，未尝试坐标回退',
                                       data={'content': text})
@@ -2214,7 +2270,7 @@ class WeChatGUI:
                 continue
             if not verify:
                 return WxResponse.success(f'消息已发送：{text}', data={'content': text})
-            if self._wait_landed(text, who, mark):
+            if mark is not None and self._wait_landed(text, who, mark):
                 return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
             return WxResponse.failure(
                 '消息已操作发送，但数据库未确认（等了 %gs）'
@@ -2272,26 +2328,25 @@ class WeChatGUI:
     def _verify_usernames(self, who: Optional[str]) -> List[str]:
         """把 ``who`` 解析成候选 username 列表（消息表按 username 键）。
 
-        直接拿显示名查消息表是**静默失败**的：查不到就返回空列表，看起来像
-        「没发出去」。所以先按通讯录解析一遍，再把原名留在后面兜底。
-        水位和回读必须走同一个口径，否则两边量的不是同一个会话。
+        通讯录搜索是模糊查询。只接受原生账号或唯一完整名称，不拿相似会话当回执。
         """
         try:
             db = self._get_db()
             if not who:
                 return [db.get_self_info()['username']]
-            names = [h['username'] for h in db.search_contact(who)
-                     if h.get('username')]
-            names.append(who)
-            seen, out = set(), []
-            for n in names:
-                if n not in seen:
-                    seen.add(n)
-                    out.append(n)
-            return out
+            if who in ('filehelper', '文件传输助手', 'File Transfer'):
+                return ['filehelper']
+            hits = [h for h in db.search_contact(who) if h.get('username')]
+            if not hits or any(h['username'] == who for h in hits):
+                return [who]
+            exact = {h['username'] for h in hits
+                     if who in (h.get('remark'), h.get('nick_name'), h.get('alias'))}
+            if len(hits) == 1 and not {'remark', 'nick_name', 'alias'}.intersection(hits[0]):
+                return [hits[0]['username']]
+            return list(exact) if len(exact) == 1 else []
         except Exception as e:
             _log_swallowed('发送校验解析会话', e)
-            return [who] if who else []
+            return []
 
     def _send_watermark(self, who: Optional[str]) -> Optional[dict]:
         """发送**前**拍一个落库水位，交给 :meth:`_verify_sent` 当门槛。
@@ -2300,17 +2355,17 @@ class WeChatGUI:
         发过、今天这次其实没发出去，校验照样返回成功。取顶部若干行的
         ``(sort_seq, local_id)`` 身份集合 + 最大 sort_seq：真实 sort_seq 大量
         并列（同会话实测最多 8 行同值），只比 ``>`` 会把刚发出去那条判成旧消息，
-        所以并列时再按身份排除。拍不到（新会话、DB 不可用）返回 None，
-        校验退回不带水位的旧行为——宁可不加门槛，不能因为门槛误判成失败。
+        所以并列时再按身份排除。空会话有零水位，读取失败或同名无法定位时
+        返回 None，调用方不能把没有水位的历史消息当成本次回执。
         """
         try:
             db = self._get_db()
             for uname in self._verify_usernames(who):
-                rows = db.get_messages(uname, limit=5)
-                if rows:
+                rows = db.get_messages(uname, limit=_RECEIPT_ROWS)
+                if rows is not None:
                     return {
                         'username': uname,
-                        'seq': max(int(r.get('sort_seq') or 0) for r in rows),
+                        'seq': max((int(r.get('sort_seq') or 0) for r in rows), default=0),
                         'ids': {(int(r.get('sort_seq') or 0),
                                  int(r.get('local_id') or 0)) for r in rows},
                     }
@@ -2356,16 +2411,20 @@ class WeChatGUI:
         try:
             db = self._get_db()
             marked = (after or {}).get('username')
+            own = db.get_self_info()['username']
             names = [marked] if marked else self._verify_usernames(who)
             for uname in names:
-                for m in db.get_messages(uname, limit=5):
+                for m in db.get_messages(uname, limit=_RECEIPT_ROWS):
                     seq = int(m.get('sort_seq') or 0)
                     if after:
                         if seq < after['seq']:
                             continue   # 比水位旧的一定不是这次发的
                         if (seq, int(m.get('local_id') or 0)) in after['ids']:
                             continue
-                    if m.get('sender_id') != 2:
+                    # 本地序号只在对应分片内有意义，跨分片必须比较解析后的账号。
+                    sender = m.get('sender_username') or db.sender_username(
+                        m.get('shard', ''), m.get('sender_id'))
+                    if not own or sender != own:
                         continue
                     content = m.get('content') or ''
                     if content == text if mode == 'exact' else text in content:
@@ -2576,16 +2635,30 @@ class WeChatGUI:
         重复点击会话会改变消息区滚动状态，重试直到探测成功。
         """
         for _ in range(5):
-            self.open_chat(who)
+            if not self.open_chat(who):
+                return False
             time.sleep(1.2)
             if self.get_input_box():
                 return True
             wxlog.debug(f'打开会话后未检测到输入框，重试 open_chat({who})')
-        return bool(self.get_input_box())
+        return False
 
     def send_file(self, path: str, who: Optional[str] = None,
                   verify: bool = False) -> WxResponse:
         """发送本地文件（剪贴板粘贴路线）。"""
+        return self._send_attachment(path, who, verify, '文件')
+
+    def _send_attachment(self, path, who, verify, label):
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式仅发送文字，未粘贴附件。请在前台模式发送图片或文件')
+        if not path or not os.path.isfile(path):
+            return WxResponse.failure(f'{label}不存在')
+        uia = self._get_uia()
+        response = self._send_by_panel(who, verify, path=path, uia=uia)
+        if response is not None:
+            return response
+        if self._window_kind(uia) == 'history':
+            return WxResponse.failure('聊天记录窗口不支持发送附件')
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         # 会话复用：目标仍是当前已打开会话且输入框可探测时跳过 open_chat
@@ -2596,34 +2669,19 @@ class WeChatGUI:
                 return WxResponse.failure(f'无法打开会话：{who}')
             self._current_chat = who
         box = self.get_input_box()
-        before_seq = self._target_seq(who)
+        before_seq = self._send_watermark(who) if verify else None
         if not self._paste_attachment_and_send(path, box):
-            return WxResponse.failure(f'文件发送失败：{path}')
+            return WxResponse.failure(f'{label}发送失败：{path}')
         if verify:
             ok = self._verify_attachment_sent(path, who, before_seq)
-            return (WxResponse.success(f'文件已发送并确认：{path}', data={'path': path})
-                    if ok else WxResponse.failure('文件已操作发送，但数据库未确认', data={'path': path}))
-        return WxResponse.success(f'文件已发送：{path}', data={'path': path})
+            return (WxResponse.success(f'{label}已发送并确认：{path}', data={'path': path})
+                    if ok else WxResponse.failure(f'{label}已操作发送，但数据库未确认', data={'path': path}))
+        return WxResponse.success(f'{label}已发送：{path}', data={'path': path})
 
     def send_image(self, path: str, who: Optional[str] = None,
                    verify: bool = False) -> WxResponse:
         """发送本地图片（剪贴板粘贴路线，微信自动作为图片消息插入）。"""
-        if not self.ensure_visible():
-            return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
-        if who and not (who == getattr(self, '_current_chat', None)
-                        and self.get_input_box()):
-            if not self._open_chat_and_settle(who):
-                return WxResponse.failure(f'无法打开会话：{who}')
-            self._current_chat = who
-        box = self.get_input_box()
-        before_seq = self._target_seq(who)
-        if not self._paste_attachment_and_send(path, box):
-            return WxResponse.failure(f'图片发送失败：{path}')
-        if verify:
-            ok = self._verify_attachment_sent(path, who, before_seq)
-            return (WxResponse.success(f'图片已发送并确认：{path}', data={'path': path})
-                    if ok else WxResponse.failure('图片已操作发送，但数据库未确认', data={'path': path}))
-        return WxResponse.success(f'图片已发送：{path}', data={'path': path})
+        return self._send_attachment(path, who, verify, '图片')
 
     def _target_seq(self, who: Optional[str]) -> int:
         """取目标会话当前最大 sort_seq，作为发送后校验的基线。"""
@@ -2641,31 +2699,41 @@ class WeChatGUI:
             return 0
 
     def _verify_attachment_sent(self, path: str, who: Optional[str],
-                                before_seq: int = 0) -> bool:
+                                before_seq=0) -> bool:
         try:
             db = self._get_db()
             own = db.get_self_info()['username']
-            if not who:
-                who = own
+            mark = before_seq if isinstance(before_seq, dict) else None
+            if not own or before_seq is None:
+                return False
+            if mark:
+                who = mark['username']
             else:
-                hits = db.search_contact(who)
-                if hits:
-                    who = hits[0]["username"]
+                who = self._verify_usernames(who)[0]
+            path = os.fsdecode(path)
             fname = os.path.basename(path)
             fname_bytes = fname.encode('utf-8')
             # 微信会自动重名文件为 名称(n).ext，匹配文件名主干
             stem = os.path.splitext(fname)[0]
             stem_bytes = stem.encode('utf-8')
             is_image = path.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'))
-            expect_type = '图片' if is_image else '文件/链接/卡片'
+            expected = {'图片'} if is_image else {'文件/链接/卡片'}
+            if path.lower().endswith('.gif'):
+                expected.add('动画表情')
             # 微信发送后 DB 异步落库，文件消息落库更慢，轮询放宽到 10s
             deadline = time.time() + (6.0 if is_image else 10.0)
             while time.time() < deadline:
-                # 优先：发送后出现了 sort_seq 更大的同类型消息（图片消息无文件名，只能靠它）
-                for m in db.get_new_messages(who, since_seq=before_seq, limit=8):
+                # 4.2.2.13 的同一批消息可能共用 sort_seq，再按本地行号排除旧记录。
+                rows = (db.get_messages(who, limit=_RECEIPT_ROWS) if mark else
+                        db.get_new_messages(who, since_seq=before_seq, limit=_RECEIPT_ROWS))
+                for m in rows:
+                    seq = int(m.get('sort_seq') or 0)
+                    if mark and (seq < mark['seq']
+                                 or (seq, int(m.get('local_id') or 0)) in mark['ids']):
+                        continue
                     sender = m.get('sender_username') or db.sender_username(
                         m.get('shard', ''), m.get('sender_id'))
-                    if sender != own or m.get('type') != expect_type:
+                    if sender != own or m.get('type') not in expected:
                         continue
                     # 文件消息再做文件名匹配，图片消息仅凭类型+时序
                     if is_image:
@@ -2733,6 +2801,8 @@ class WeChatGUI:
         target_text 与 OCR 使用相同的空格处理；匹配多条时失败，避免引用错人。
         省略 target_text 时引用最近一条。
         """
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式不打开引用菜单，请在前台模式发送')
         # 引用消息落库的正文里还包着被引用那条，只能包含匹配；水位见 _send_watermark。
         mark = self._send_watermark(who) if verify else None
         if not self.ensure_visible():
@@ -2805,7 +2875,7 @@ class WeChatGUI:
         if not self.click_send():
             return WxResponse.failure('引用内容未通过发送前检查或发送失败')
         if verify:
-            ok = self._verify_sent(text, who, mode='contains', after=mark)
+            ok = mark is not None and self._wait_landed(text, who, mark, mode='contains')
             return (WxResponse.success(f'引用已发送并确认：{text}', data={'content': text})
                     if ok else WxResponse.failure('引用已操作发送，但数据库未确认', data={'content': text}))
         return WxResponse.success(f'引用已发送：{text}', data={'content': text})
@@ -2819,12 +2889,15 @@ class WeChatGUI:
 
         流程：输入框键入 '@' → OCR 成员选择弹层定位成员 → 点击 → 输入正文 → 发送。
         """
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式不打开群成员菜单，请在前台模式发送')
         # @ 消息落库正文带有「@昵称」包装，只能包含匹配；水位见 _send_watermark。
         mark = self._send_watermark(who) if verify else None
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         if who:
-            self.open_chat(who)
+            if not self.open_chat(who):
+                return WxResponse.failure('未打开指定群聊')
             time.sleep(0.8)
         if not self.focus_input():
             return WxResponse.failure('输入框不可用')
@@ -2845,9 +2918,10 @@ class WeChatGUI:
         time.sleep(0.6)
         if text and not self.input_text(text):
             return WxResponse.failure('输入消息正文失败')
-        self.click_send()
+        if not self.click_send():
+            return WxResponse.failure('@消息提交未确认，不再自动重试')
         if verify:
-            ok = self._verify_sent(text, who, mode='contains', after=mark)
+            ok = mark is not None and self._wait_landed(text, who, mark, mode='contains')
             return (WxResponse.success(f'@成员消息已发送并确认', data={'member': member, 'content': text})
                     if ok else WxResponse.failure('@消息已操作发送，但数据库未确认', data={'member': member}))
         return WxResponse.success(f'@成员消息已发送', data={'member': member, 'content': text})

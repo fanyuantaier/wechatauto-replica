@@ -1341,6 +1341,10 @@ class WeChatUIA:
         不认 wxid）。搜索框残留会影响命中，每次打开前先清空重试。
         """
         self._selection_blocked = False
+        self._selected_name = None
+        if WxParam.BACKGROUND_SEND:
+            from ._uia_send import background_ready
+            return index is None and section is None and background_ready(self, keyword)
         if not keyword or not keyword.strip() or not self.ensure_window():
             return False
         win = self._win
@@ -1407,21 +1411,28 @@ class WeChatUIA:
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if self.current_chat() == used_kw:
+                self._selected_name = used_kw
                 return True
             time.sleep(0.1)
         self._selection_blocked = True
         return False
 
     def send_text(self, text: str) -> bool:
-        """在已打开会话的输入框发送文本。返回是否成功。
+        """在已打开会话发送，4.2 聊天面板要求全文一致且发送按钮就绪。"""
+        return self._send_text(text, None)
 
-        回车之前先回读输入框内容比对（阈值 ``WxParam.SEND_CONTENT_RATIO``）：
-        Ctrl+V 有可能整个落空（焦点没落到输入框上），这时按键照样打下去，
-        发出去的会是空消息或上一轮残留的内容。判不达标就不回车并清空。
-        """
+    def _send_text(self, text: str, who: Optional[str]) -> bool:
         self._send_attempted = False
-        if not self.ensure_window():
+        self._send_error = ''
+        if not WxParam.BACKGROUND_SEND and not self.ensure_window():
             return False
+        from ._uia_send import send
+        sent = send(self, who, text=text, background=WxParam.BACKGROUND_SEND)
+        if sent is not None:
+            return sent
+        if who and self.current_chat() != who:
+            if not self.open_chat(who) or self.current_chat() != (self._selected_name or who):
+                return False
         e = self._chat_input()
         if e is None:
             return False
@@ -1431,8 +1442,8 @@ class WeChatUIA:
         ok, got, score = self._paste_landed(e, text)
         if not ok:
             wxlog.warning(
-                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回=%r",
-                score, float(WxParam.SEND_CONTENT_RATIO), (got or "")[:80])
+                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回长度=%d",
+                score, float(WxParam.SEND_CONTENT_RATIO), len(got or ""))
             try:
                 e.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
             except Exception:
@@ -1448,11 +1459,7 @@ class WeChatUIA:
 
     def send_text_to(self, text: str, who: str) -> bool:
         """打开会话并发送文本（组合动作）。"""
-        if self.current_chat() == who:
-            return self.send_text(text)
-        if not self.open_chat(who):
-            return False
-        return self.send_text(text)
+        return bool(who and who.strip() and self._send_text(text, who))
 
     def voice_call(self, who: Optional[str] = None, video: bool = False) -> bool:
         """发起语音/视频通话（点击标题栏通话按钮 → 选择菜单项）。

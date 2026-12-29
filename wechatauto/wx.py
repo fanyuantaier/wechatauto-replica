@@ -26,6 +26,7 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
+from functools import wraps
 from typing import (
     Callable,
     TYPE_CHECKING,
@@ -42,6 +43,16 @@ from wechatauto.utils.lock import uilock
 
 if TYPE_CHECKING:
     from wechatauto.msgs.base import Message
+
+
+def _foreground_only(func):
+    """这些操作必须打开交互菜单，在获取可能置前微信的 UIA 实例之前拦截。"""
+    @wraps(func)
+    def checked(*args, **kwargs):
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式仅向已打开的会话发送文字，请在前台模式执行此操作')
+        return func(*args, **kwargs)
+    return checked
 
 
 def _find_descendant(control, predicate, max_depth: int = 12):
@@ -373,6 +384,7 @@ class Chat:
         self._gui.bring_to_front()
 
     @uilock
+    @_foreground_only
     def VoiceCall(self, who: str = None, video: bool = False) -> WxResponse:
         """发起语音/视频通话。
 
@@ -392,6 +404,7 @@ class Chat:
         return WxResponse.success(f'已发起通话：{target}')
 
     @uilock
+    @_foreground_only
     def Poke(self, who: str = None) -> WxResponse:
         """对联系人发起「拍一拍」（右键头像 → 点击拍一拍）。
 
@@ -410,6 +423,7 @@ class Chat:
         return WxResponse.success(f'已对 {target} 拍一拍')
 
     @uilock
+    @_foreground_only
     def RecallLastMessage(self, who: str = None) -> WxResponse:
         """撤回当前会话最近一条自己发送的消息。
 
@@ -428,6 +442,7 @@ class Chat:
         return WxResponse.success(f'已撤回对 {target} 发送的最近一条消息')
 
     @uilock
+    @_foreground_only
     def ForwardVoiceMessage(
             self,
             who: str = None,
@@ -549,7 +564,7 @@ class Chat:
         Args:
             msg: 消息内容
             who: 发送对象，不指定则发送给当前聊天对象
-            clear: 是否发送前清空编辑框（GUI 路径恒清理）
+            clear: 兼容参数。4.2 聊天面板遇到已有草稿会停止，避免覆盖。
             at: @对象（支持 str 或 list）
             exact: 是否精确匹配会话名
 
@@ -977,6 +992,7 @@ class WeChat(Chat, Listener):
                  skipped=res['skipped'], names=names))
 
     @uilock
+    @_foreground_only
     def SendToLabel(self, text: str, label: str, members=None,
                     dry_run: bool = False, limit: int = None,
                     verify: bool = True) -> WxResponse:
@@ -1099,6 +1115,7 @@ class WeChat(Chat, Listener):
         return r
 
     @uilock
+    @_foreground_only
     def ForwardMessage(self, to, chat: str = None, match: str = None,
                        dry_run: bool = False, chunk: int = None,
                        verify: bool = True, text: str = None) -> WxResponse:
@@ -1134,6 +1151,7 @@ class WeChat(Chat, Listener):
         return self._forward_response(r, dry_run, len(names))
 
     @uilock
+    @_foreground_only
     def ForwardFavorite(self, to, match: str = None, index: int = 0,
                         scroll: int = 0, dry_run: bool = False,
                         chunk: int = None, verify: bool = True) -> WxResponse:
@@ -1197,6 +1215,7 @@ class WeChat(Chat, Listener):
             + (f"，跳过 {len(r['skipped'])} 人" if r.get('skipped') else ""), r)
 
     @uilock
+    @_foreground_only
     def ForwardToLabel(self, label: str, chat: str = None, match: str = None,
                        dry_run: bool = True, limit: int = None,
                        chunk: int = None, verify: bool = True,
@@ -1718,7 +1737,7 @@ class WeChat(Chat, Listener):
         for _ in range(2):
             if not self._gui.open_chat(chat.who):
                 return None
-            if self._gui.get_input_box():
+            if WxParam.BACKGROUND_SEND or self._gui.get_input_box():
                 self._current_chat = chat
                 self.who = chat.who
                 self._wxid = chat._wxid
