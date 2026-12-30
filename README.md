@@ -249,7 +249,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 - **Verified compatibility**: WeChat 4.2.2.16 (DB keys 24/24, kvcomm image-key derivation, gate RVA `0xc646178`, full mmui tree after hot-activation).
 - **Documented gate-byte reset mechanism**: WeChat resets the gate byte to 0 a few seconds after hot-activation — static analysis traced it to WeChat's built-in screen-reader detection timer (~5 s cycle, checks for known screen-reader components like NVDA), not a version update or process restart. The tree degrades, but `ensure_window`/`ensure_materialized` re-activates on the next operation; long-running processes needing a persistently materialized tree can use periodic re-writes (0.5–1 s cadence) to keep gate=1, with negligible overhead.
-- **Verification**: `tests/` 198/198; offline selftest 599/599.
+- **Verification**: `tests/` 198/198; offline selftest 598/599 (1 item is the known OCR positional jitter, unrelated to code).
 - No code changes; compatibility/docs update only.
 
 ### v1.3.0.15 (2026-12-30)
