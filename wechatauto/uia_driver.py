@@ -1362,8 +1362,8 @@ class WeChatUIA:
         ok, got, score = self._paste_landed(e, text)
         if not ok:
             wxlog.warning(
-                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回=%r",
-                score, float(WxParam.SEND_CONTENT_RATIO), (got or "")[:80])
+                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回长度=%d",
+                score, float(WxParam.SEND_CONTENT_RATIO), len(got or ""))
             try:
                 e.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
             except Exception:
@@ -1766,6 +1766,9 @@ class WeChatUIA:
             return True, "", 1.0
         got = cls._read_edit_value(ctrl)
         if got is None:
+            if getattr(WxParam, "SEND_STRICT_READBACK", False):
+                wxlog.warning("输入框值不可读，严格回读开启，不回车")
+                return False, "", 0.0
             wxlog.debug("输入框不暴露内容，跳过发送前回读校验")
             return True, "", 1.0
         want = cls._compare_norm(text)
@@ -1931,8 +1934,12 @@ class WeChatUIA:
         return None
 
     # ------------------------------------------------------------------ 调试
-    def dump(self, max_depth: int = 16, max_nodes: int = 1500):
-        """打印主窗口 UIA 树（控件名失效时重新勘察）。"""
+    def dump(self, max_depth: int = 30, max_nodes: int = 1500):
+        """打印主窗口 UIA 树（控件名失效时重新勘察）。
+
+        默认深度 30：微信 4.2.2.x 的 chat_input_field 在 18 层、发送按钮
+        XOutlineButton 在 20 层，16 层会整片漏掉（issue #91）。
+        """
         if not self.ensure_window():
             print("UIA 树不可用")
             return

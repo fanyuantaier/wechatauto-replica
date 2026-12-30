@@ -57,6 +57,11 @@ class WxParam:
     # 会折算成输入框里实际的 U+FFFC 占位符，折算后是 1.0。
     SEND_CONTENT_RATIO: float = 0.6
 
+    # 严格回读（issue #90）：开启后，输入框值读不到（None）不再放行，
+    # 而是判失败不回车；关闭时保持旧行为（读不到视为无探测能力，放行）。
+    # 默认关闭：旧版本微信输入框不暴露 ValuePattern 时，开启会锁死发送。
+    SEND_STRICT_READBACK: bool = False
+
     # 是否允许使用 OCR（Windows 自带 WinRT 识别）作为定位/判据手段。
     # 默认开。关掉后所有 OCR 调用一律返回空结果，相关功能改走 UIA 控件树；
     # 没有 UIA 等价物的地方会**明确失败而不是盲猜坐标**，例如：

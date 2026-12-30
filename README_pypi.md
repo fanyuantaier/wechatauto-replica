@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.14
+> 当前版本：1.3.0.15
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,15 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.15（2026-12-30）
+
+- **at_member 失败传播与 @ 标记保护（issue #90）。** `open_chat()` 结果现在会被检查——目标会话打开失败即停止，不再键入 `@`；`click_send()` 结果如实向上传递，「已尝试但未确认」（`_send_attempted`）单独报告，调用方不会对同一条消息重复 @。选中成员后正文改用 `_input_text_keep_mention()`（光标移到末尾再粘贴）追加，不再走 `input_text()`——它的 Ctrl+A 全选删除会把「@昵称」标记一起清掉。
+- **严格回读开关（issue #90）。** 新增 `WxParam.SEND_STRICT_READBACK`（默认 `False`）：开启后输入框值读不到（`ValuePattern`/`LegacyIAccessible` 均不暴露）判失败而非放行，部分落字的粘贴不再回车。默认关闭：旧版微信输入框不暴露值时，开启会锁死发送。
+- **警告不再回显输入框正文（issue #90）。** 发送前内容不符的告警只记相似度与读回长度。
+- **dump() 默认深度 16 → 30（issue #91）。** 微信 4.2.2.x 上 `chat_input_field` 在树深 18 层、发送按钮 `mmui::XOutlineButton` 在 20 层，16 层会把两者整片漏掉，诊断表现为「缺发送区」。`describe_layout()` 本来就用的 30。
+- **已验证兼容微信 4.2.2.16**：数据库密钥 24/24、kvcomm 图片密钥派生正常，gate RVA 为 `0xc646178`；热激活后数秒 gate 字节自行复位（微信自身行为），下次操作自动重新热激活。
+- 验证：`tests/` 198/198（新增 10 项）、离线 selftest 585/585。
 
 ### v1.3.0.14（2026-12-26）
 
@@ -1214,7 +1223,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.14 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.15 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 

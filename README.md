@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.14 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.15 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -244,6 +244,15 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.15 (2026-12-30)
+
+- **at_member failure propagation and mention safety (issue #90).** `open_chat()` result is now checked — a failed target open stops before typing `@`; `click_send()` result is propagated instead of being swallowed, and "attempted but unconfirmed" (`_send_attempted`) is reported distinctly so callers never re-@ the same message. After selecting a member, the body is appended with `_input_text_keep_mention()` (cursor to end + paste) instead of `input_text()`, whose Ctrl+A select-all would wipe the `@nickname` marker.
+- **Strict readback option (issue #90).** New `WxParam.SEND_STRICT_READBACK` (default `False`): when enabled, an unreadable input-box value (`ValuePattern`/`LegacyIAccessible` both absent) is treated as a failure instead of being let through, so a partially-landed paste no longer presses Enter. Off by default because older builds that expose no value pattern would otherwise be locked out of sending.
+- **Warnings no longer echo input-box content (issue #90).** Send-time mismatch warnings now log similarity and read-back length only.
+- **dump() default depth 16 -> 30 (issue #91).** On WeChat 4.2.2.x, `chat_input_field` sits at tree depth 18 and the send button `mmui::XOutlineButton` at depth 20; depth 16 dropped both, so diagnostics reported a missing input area. `describe_layout()` already used 30.
+- **Verified compatibility**: WeChat 4.2.2.16 (DB keys 24/24, kvcomm image-key derivation, gate RVA `0xc646178`; gate byte resets to 0 a few seconds after hot-activation — WeChat's own behavior, re-activated on the next operation).
+- Verification: `tests/` 198/198 (10 new tests); offline selftest 585/585.
 
 ### v1.3.0.14 (2026-12-26)
 

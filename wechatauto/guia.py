@@ -2011,6 +2011,34 @@ class WeChatGUI:
         time.sleep(0.8)
         return self._input_box_has_text()
 
+    def _input_text_keep_mention(self, text: str) -> bool:
+        """在已有「@昵称」标记的输入框里**追加**正文，不清空既有内容。
+
+        选中群成员后输入框里已经有 @ 标记，走普通 input_text 会被开头的
+        Ctrl+A 全选删除一起清掉，@ 就丢了（issue #90）。
+        """
+        self._pending_text = text
+        for attempt in range(1, 4):
+            box = self.get_input_box()
+            if not box:
+                time.sleep(0.4)
+                continue
+            if not self.focus_input(box):
+                time.sleep(0.3)
+                continue
+            if self.set_clipboard(text) is False:
+                time.sleep(0.4)
+                continue
+            # 光标移到末尾再粘贴，不动既有内容
+            self._input.key(VK_END)
+            self._input.key(VK_V, ctrl=True)
+            time.sleep(0.6)
+            if self._input_box_has_text(box):
+                self._last_input_box = box
+                return True
+            time.sleep(0.3)
+        return False
+
     @staticmethod
     def _to_pinyin(text: str) -> str:
         """极简中文 → 拼音映射（仅内置少量常用词，供回退路径使用）。
@@ -2080,9 +2108,12 @@ class WeChatGUI:
         except Exception as e:
             wxlog.debug(f'回车前回读失败，按旧行为放行：{e!r}')
             return True
+        if not self._pending_text_ok(pending):
+            return False
+        # 只在内容确实不符时告警，不回显输入框正文（issue #90）
         if not ok:
             wxlog.warning(
-                f'回车前内容与待发文本不符（相似度 {score:.2f}），不发送；读回={got!r}')
+                f'回车前内容与待发文本不符（相似度 {score:.2f}），不发送；读回长度={len(got or "")}')
             return False
         return True
 
@@ -2822,7 +2853,8 @@ class WeChatGUI:
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         if who:
-            self.open_chat(who)
+            if not self.open_chat(who):
+                return WxResponse.failure(f'打开会话失败：{who}')
             time.sleep(0.8)
         if not self.focus_input():
             return WxResponse.failure('输入框不可用')
@@ -2841,9 +2873,17 @@ class WeChatGUI:
             return WxResponse.failure(f'未在成员列表中找到：{member}')
         self.wx_click(self.origin_x + target[0], self.origin_y + target[1])
         time.sleep(0.6)
-        if text and not self.input_text(text):
-            return WxResponse.failure('输入消息正文失败')
-        self.click_send()
+        if text:
+            # 选中成员后输入框里已有「@昵称」标记，不能走全选删除的
+            # input_text（会把 @ 标记一起清掉）；直接追加正文。
+            if not self._input_text_keep_mention(text):
+                return WxResponse.failure('输入消息正文失败')
+        if not self.click_send():
+            if self._send_attempted:
+                return WxResponse.failure('已尝试发送 @ 消息但结果未确认，为避免重复 @ 不再重试',
+                                          data={'member': member})
+            return WxResponse.failure('@消息未发送（发送前检查未通过或输入框无内容）',
+                                      data={'member': member})
         if verify:
             ok = self._verify_sent(text, who, mode='contains', after=mark)
             return (WxResponse.success(f'@成员消息已发送并确认', data={'member': member, 'content': text})
