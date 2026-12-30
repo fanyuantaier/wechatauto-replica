@@ -39,7 +39,7 @@ import struct
 import time
 from ctypes import wintypes
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import uiautomation as auto
 
@@ -68,6 +68,8 @@ SESSION_LIST_AID = "session_list"
 SEARCH_LIST_AID = "search_list"
 RESULT_AID_PREFIX = "search_item_"                 # 真实可打开结果的 aid 前缀
 CHAT_INPUT_AID = "chat_input_field"                # 输入框；其 .Name == 当前聊天对象
+MENTION_TABLE_AIDS = ("chat_mention_list",)         # @ 成员弹层里的列表
+MENTION_CELL_CLASS = "mmui::XTableCell"             # 弹层里的每个成员行
 # 输入框控件的 Name 是「会话名 + 输入占位符尾巴」拼出来的：框内为空时占位符
 # 会被拼进 Name。2026-10-07 本机 4.1.15.13 实测尾巴是「按住鼠标 语音输入文字」
 # （文件传输助手 → Name = "文件传输助手按住鼠标 语音输入文字"）。不剥掉的话
@@ -91,6 +93,17 @@ def _clean_chat_name(name: Optional[str]) -> Optional[str]:
 # 行内表情码：微信输入框把 [微笑] 这类代码渲染成 1 个 U+FFFC 对象占位符
 # （2026-10-04 实测 4.1.15.13），发送前回读比对时要按这个折算。
 _STICKER_CODE = re.compile(r"\[[^\[\]]{1,10}\]")
+
+
+class PasteCheck(NamedTuple):
+    """输入框回读结果（结构化诊断字段；``got`` 仅供内部比较，不写进日志）。"""
+
+    ok: bool
+    reason: str
+    want_len: int
+    got_len: int
+    score: float
+    got: Optional[str]
 
 # ---------------------------------------------------------------------------
 # 新旧版本兼容候选
@@ -1343,12 +1356,132 @@ class WeChatUIA:
             return True
         return False
 
-    def send_text(self, text: str) -> bool:
+    def _mention_cells(self) -> List[object]:
+        """返回当前 @ 成员弹层里的成员行控件；弹层不在返回 []。
+
+        4.2.1.11 实测弹层 ``mmui::XPopover(MentionPopover)`` 挂在主窗子树里，
+        成员行是 ``mmui::XTableView(chat_mention_list)`` 下的 XTableCell；
+        同时兼容弹层作为绑定窗口所属独立顶层窗的版本。
+        """
+        root = self._find_main() or self._win
+        if root is None:
+            return []
+        roots = [root]
+        try:
+            hwnd = int(root.NativeWindowHandle)
+            pid = self._bound_pid or self._pid_from_hwnd(hwnd)
+            if hwnd and pid:
+                for popup in self._search_popup_hwnds(hwnd, pid):
+                    if popup == hwnd:
+                        continue
+                    try:
+                        ctl = auto.ControlFromHandle(popup)
+                        if ctl is not None and int(ctl.NativeWindowHandle) == popup:
+                            roots.append(ctl)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        for r in roots:
+            try:
+                table = _find_by(
+                    r,
+                    lambda c: _aid_hit(getattr(c, "AutomationId", ""),
+                                       MENTION_TABLE_AIDS),
+                    max_depth=30, deadline=time.monotonic() + 0.8)
+            except Exception:
+                table = None
+            if table is None:
+                continue
+            cells = []
+
+            def walk(c, depth=0):
+                if depth > 6:
+                    return
+                try:
+                    children = c.GetChildren()
+                except Exception:
+                    return
+                for ch in children:
+                    try:
+                        if (ch.ClassName or "") == MENTION_CELL_CLASS:
+                            cells.append(ch)
+                            continue
+                    except Exception:
+                        continue
+                    walk(ch, depth + 1)
+
+            try:
+                walk(table)
+            except Exception:
+                pass
+            if cells:
+                return cells
+        return []
+
+    def click_mention(self, member: str, timeout: float = 1.2) -> bool:
+        """在 @ 成员弹层里点击指定成员的控件行。
+
+        只在绑定窗口的 UIA 树里找弹层（不跨进程/不全局搜索）；按名字
+        精确优先、其次前缀/包含。未找到或点击失败返回 False，由调用方
+        决定是否再用 OCR 回落。点击落点取成员行偏右（名字区，避开左侧
+        头像——实测点头像不会选中成员）。
+        """
+        want = (member or "").strip()
+        if not want:
+            return False
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            cells = self._mention_cells()
+            if cells or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        if not cells:
+            return False
+        named = []
+        for cell in cells:
+            try:
+                name = (cell.Name or "").strip()
+            except Exception:
+                name = ""
+            if name:
+                named.append((name, cell))
+        chosen = None
+        for name, cell in named:
+            if name == want:
+                chosen = cell
+                break
+        if chosen is None:
+            for name, cell in named:
+                if name.startswith(want) or want in name:
+                    chosen = cell
+                    break
+        if chosen is None:
+            return False
+        try:
+            r = chosen.BoundingRectangle
+            if not r or r.width() <= 0 or r.height() <= 0:
+                return False
+            x = int(r.left + r.width() * 0.35)
+            y = int((r.top + r.bottom) // 2)
+        except Exception:
+            return False
+        self._click_at(x, y)
+        return True
+
+    def send_text(self, text: str, strict_readback: Optional[bool] = None) -> bool:
         """在已打开会话的输入框发送文本。返回是否成功。
 
         回车之前先回读输入框内容比对（阈值 ``WxParam.SEND_CONTENT_RATIO``）：
         Ctrl+V 有可能整个落空（焦点没落到输入框上），这时按键照样打下去，
-        发出去的会是空消息或上一轮残留的内容。判不达标就不回车并清空。
+        发出去的会是空消息或上一轮残留的内容。判不达标就不回车。
+
+        ``strict_readback=True``（或 ``WxParam.SEND_STRICT_READBACK``）走严格
+        回读：短暂轮询等输入框 Value 就绪，要求可读且归一化后完全一致（允许
+        空白/换行与行内表情渲染差异）；读不到、缺失或只粘了一部分都不回车，
+        也不清空归属不明的草稿。默认模式沿用相似度阈值，并额外拒绝读回长度
+        短于待发文本的截断粘贴；读不回值时保持旧行为放行。
         """
         self._send_attempted = False
         if not self.ensure_window():
@@ -1356,18 +1489,38 @@ class WeChatUIA:
         e = self._chat_input()
         if e is None:
             return False
+        strict = self._strict_readback_enabled(strict_readback)
         self._paste_into(e, text, clear=True)
         rhythm.gate('send')
         rhythm.nap(0.2)
-        ok, got, score = self._paste_landed(e, text)
-        if not ok:
+        if strict:
+            timeout = max(0.0, float(
+                getattr(WxParam, "SEND_READBACK_TIMEOUT", 1.0) or 0.0))
+            deadline = time.monotonic() + timeout
+            while True:
+                ok, got, score = self._paste_landed(e, text, strict=True)
+                check = self._paste_check_from(text, ok, got, score, strict=True)
+                if check.ok or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        else:
+            ok, got, score = self._paste_landed(e, text)
+            check = self._paste_check_from(text, ok, got, score, strict=False)
+        if not check.ok:
+            # 只记录结构化原因、长度和相似度；输入框里可能是用户隐私草稿，
+            # 不能把读回的正文写进告警（关掉文件日志后控制台仍会输出告警）。
             wxlog.warning(
-                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回=%r",
-                score, float(WxParam.SEND_CONTENT_RATIO), (got or "")[:80])
-            try:
-                e.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
-            except Exception:
-                pass
+                "输入框回读校验未通过（原因=%s，严格=%s，期望长度=%d，读回长度=%d，"
+                "相似度=%.2f，阈值=%.2f），不回车",
+                check.reason, strict, check.want_len, check.got_len,
+                check.score, float(getattr(WxParam, "SEND_CONTENT_RATIO", 0.6) or 0))
+            if not strict:
+                # 旧路径保持原有收尾：清掉没落对的输入，便于上层重试。
+                # 严格模式不清空：内容可能属于用户草稿或只粘了一半，归属无法确认。
+                try:
+                    e.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
+                except Exception:
+                    pass
             return False
         try:
             # SendKeys 抛异常也可能已经投递回车，调用方不能据 False 重新发送。
@@ -1754,26 +1907,109 @@ class WeChatUIA:
         """
         return _STICKER_CODE.sub("￼", "".join((text or "").split()))
 
-    @classmethod
-    def _paste_landed(cls, ctrl, text: str) -> Tuple[bool, str, float]:
-        """回读输入框并与待发内容比相似度。返回 (是否达标, 读回值, 相似度)。
+    @staticmethod
+    def _strict_readback_enabled(strict: Optional[bool]) -> bool:
+        if strict is None:
+            return bool(getattr(WxParam, "SEND_STRICT_READBACK", False))
+        return bool(strict)
 
-        读不回值时判达标 —— 没有探测能力不等于内容错了。若把"读不到"当失败，
-        控件改版哪天不暴露 ValuePattern 了，发送功能会全线锁死。
+    @classmethod
+    def _paste_check(cls, ctrl, text: str,
+                     strict: Optional[bool] = None) -> PasteCheck:
+        """回读并判定输入框是否真的落进了待发内容（结构化结果）。
+
+        普通模式沿用 ``SEND_CONTENT_RATIO`` 相似度阈值；读不回值时放行 ——
+        没有探测能力不等于内容错了，不能因控件改版把发送全锁死。
+        严格模式要求控件可读且归一化后**完全一致**（空白/换行、
+        ``[表情]``→U+FFFC 的差异已由 :meth:`_compare_norm` 归一化），
+        读不到、空、少字或内容不同都判失败。
         """
+        strict = cls._strict_readback_enabled(strict)
         need = float(getattr(WxParam, "SEND_CONTENT_RATIO", 0.6) or 0)
-        if need <= 0:
-            return True, "", 1.0
+        want = cls._compare_norm(text)
+        want_len = len(want)
+        if not strict and need <= 0:
+            return PasteCheck(True, "disabled", want_len, 0, 1.0, "")
         got = cls._read_edit_value(ctrl)
         if got is None:
+            if strict:
+                return PasteCheck(False, "unreadable", want_len, -1, 0.0, None)
             wxlog.debug("输入框不暴露内容，跳过发送前回读校验")
-            return True, "", 1.0
-        want = cls._compare_norm(text)
+            return PasteCheck(True, "unreadable_skipped", want_len, -1, 1.0, None)
         have = cls._compare_norm(got)
+        got_len = len(have)
         if not want:
-            return True, got, 1.0
+            if not strict:
+                return PasteCheck(True, "empty_want", want_len, got_len, 1.0, got)
+            # 严格模式不允许「待发为空但输入框有任意草稿」也放行。
+            if not have:
+                return PasteCheck(True, "ok", want_len, got_len, 1.0, got)
+            return PasteCheck(False, "mismatch", want_len, got_len, 0.0, got)
         score = difflib.SequenceMatcher(None, want, have, autojunk=False).ratio()
-        return score >= need, got, score
+        if strict:
+            if have == want:
+                return PasteCheck(True, "ok", want_len, got_len, score, got)
+            if not have:
+                reason = "empty"
+            elif got_len < want_len:
+                reason = "incomplete"
+            else:
+                reason = "mismatch"
+            return PasteCheck(False, reason, want_len, got_len, score, got)
+        # 相似度过关还不够：输入内容明显短于待发文本就是粘丢了一截
+        # （如 10 位数字只剩前 5 位，ratio 0.667 >= 0.6），同样不能回车。
+        ok = score >= need and got_len >= want_len
+        if ok:
+            reason = "ok"
+        elif not have:
+            reason = "empty"
+        elif got_len < want_len:
+            reason = "incomplete"
+        else:
+            reason = "mismatch"
+        return PasteCheck(ok, reason, want_len, got_len, score, got)
+
+    @classmethod
+    def _paste_check_from(cls, text: str, ok: bool, got: Optional[str], score: float,
+                          strict: bool = False) -> PasteCheck:
+        """把 ``_paste_landed`` 的返回值整理成结构化诊断。
+
+        单独保留这个入口，是为了让外部/测试替换 ``_paste_landed`` 时
+        ``send_text`` 仍走替换后的结果，同时告警还能带上原因与长度。
+        """
+        want = cls._compare_norm(text)
+        want_len = len(want)
+        if got is None:
+            return PasteCheck(bool(ok), "ok" if ok else "unreadable",
+                              want_len, -1, float(score), None)
+        have = cls._compare_norm(got)
+        got_len = len(have)
+        if ok:
+            reason = "ok"
+        elif not have:
+            reason = "empty"
+        elif got_len < want_len:
+            reason = "incomplete"
+        else:
+            reason = "mismatch"
+        return PasteCheck(bool(ok), reason, want_len, got_len, float(score), got)
+
+    @classmethod
+    def _paste_landed(cls, ctrl, text: str,
+                      strict: Optional[bool] = None) -> Tuple[bool, Optional[str], float]:
+        """回读输入框并与待发内容比对。返回 (是否达标, 读回值, 相似度)。
+
+        严格模式见 :meth:`_paste_check`；读不回值时返回 None。普通模式
+        读不回值时判达标并返回空串（保持旧调用方兼容）。
+        """
+        check = cls._paste_check(ctrl, text, strict=strict)
+        if check.got is not None:
+            got = check.got
+        elif cls._strict_readback_enabled(strict):
+            got = None
+        else:
+            got = ""
+        return check.ok, got, check.score
 
     # ------------------------------------------------------------------ 消息列表定位
     def _message_list(self, win=None):

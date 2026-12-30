@@ -57,6 +57,15 @@ class WxParam:
     # 会折算成输入框里实际的 U+FFFC 占位符，折算后是 1.0。
     SEND_CONTENT_RATIO: float = 0.6
 
+    # 严格回读开关：True 时粘贴后输入框必须能读到值，且归一化后与待发文本
+    # 完全一致（空白/换行与 [表情] 渲染成 U+FFFC 的差异仍允许），否则不回车；
+    # 读不到值、内容缺失或只是部分粘贴都判失败，也不清空归属不明的草稿。
+    # 默认 False 保持旧的相似度阈值行为；单次调用可用 ``strict_readback=`` 覆盖。
+    SEND_STRICT_READBACK: bool = False
+
+    # 严格回读模式下，粘贴后等待输入框 Value 就绪的最长轮询时间（秒）。
+    SEND_READBACK_TIMEOUT: float = 1.0
+
     # 是否允许使用 OCR（Windows 自带 WinRT 识别）作为定位/判据手段。
     # 默认开。关掉后所有 OCR 调用一律返回空结果，相关功能改走 UIA 控件树；
     # 没有 UIA 等价物的地方会**明确失败而不是盲猜坐标**，例如：
