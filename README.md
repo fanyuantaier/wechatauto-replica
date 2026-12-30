@@ -252,7 +252,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - **Warnings no longer echo input-box content (issue #90).** Send-time mismatch warnings now log similarity and read-back length only.
 - **dump() default depth 16 -> 30 (issue #91).** On WeChat 4.2.2.x, `chat_input_field` sits at tree depth 18 and the send button `mmui::XOutlineButton` at depth 20; depth 16 dropped both, so diagnostics reported a missing input area. `describe_layout()` already used 30.
 - **Verified compatibility**: WeChat 4.2.2.16 (DB keys 24/24, kvcomm image-key derivation, gate RVA `0xc646178`; gate byte resets to 0 a few seconds after hot-activation — WeChat's own behavior, re-activated on the next operation).
-- Verification: `tests/` 198/198 (10 new tests); offline selftest 585/585.
+- Verification: `tests/` 198/198 (10 new tests); offline selftest 599/599.
 
 ### v1.3.0.14 (2026-12-26)
 
