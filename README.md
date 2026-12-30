@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.15 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.16 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -244,6 +244,13 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.16 (2026-12-30)
+
+- **Verified compatibility**: WeChat 4.2.2.16 (DB keys 24/24, kvcomm image-key derivation, gate RVA `0xc646178`, full mmui tree after hot-activation).
+- **Documented gate-byte reset mechanism**: WeChat resets the gate byte to 0 a few seconds after hot-activation — static analysis traced it to WeChat's built-in screen-reader detection timer (~5 s cycle, checks for known screen-reader components like NVDA), not a version update or process restart. The tree degrades, but `ensure_window`/`ensure_materialized` re-activates on the next operation; long-running processes needing a persistently materialized tree can use periodic re-writes (0.5–1 s cadence) to keep gate=1, with negligible overhead.
+- **Verification**: `tests/` 198/198; offline selftest 599/599.
+- No code changes; compatibility/docs update only.
 
 ### v1.3.0.15 (2026-12-30)
 

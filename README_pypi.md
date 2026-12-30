@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.15
+> 当前版本：1.3.0.16
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,13 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.16（2026-12-30）
+
+- **已验证兼容微信 4.2.2.16**：数据库密钥 24/24、kvcomm 图片密钥派生正常，gate RVA 为 `0xc646178`，热激活后 UIA 深层树完整（`main_window/search_box/session_list/main_tabbar` 命中）。
+- **记录 gate 字节复位机制**：热激活后数秒微信会自行把 gate 字节复位为 0——经静态分析确认是微信内置的读屏器检测定时器（约 5 秒周期，检测系统里是否运行 NVDA 等已知读屏器组件），不是版本更新或进程重启所致。树退化后 `ensure_window`/`ensure_materialized` 会在下次操作时自动重新热激活，使用上无需干预；需要常驻可用控件树的长驻进程可用周期性补写（0.5–1 秒节奏）保持 gate=1，实测开销可忽略。
+- **验证**：`tests/` 198/198、离线 selftest 599/599。
+- 无代码改动，纯兼容性/文档更新。
 
 ### v1.3.0.15（2026-12-30）
 
@@ -1223,7 +1230,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.15 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.16 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
