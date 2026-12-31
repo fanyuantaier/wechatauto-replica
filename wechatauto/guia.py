@@ -2108,8 +2108,6 @@ class WeChatGUI:
         except Exception as e:
             wxlog.debug(f'回车前回读失败，按旧行为放行：{e!r}')
             return True
-        if not self._pending_text_ok(pending):
-            return False
         # 只在内容确实不符时告警，不回显输入框正文（issue #90）
         if not ok:
             wxlog.warning(
