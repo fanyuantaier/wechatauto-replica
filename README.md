@@ -109,6 +109,12 @@ quick_send("Hello", "filehelper", verify=True)   # verify=True reads back from D
 quick_send_file(r"D:\report.pdf", "filehelper")
 ```
 
+On Windows WeChat 4.2.2.13, set `WxParam.BACKGROUND_SEND = True` before creating
+`WeChatGUI` for text in the already open chat. Keep the desktop unlocked. Background
+mode refuses chat switches, attachments and menu actions. Use the default foreground
+mode for images and GIFs. See [the sending guide](GUIDE.md#5-发送消息--sending-messages)
+for setup, verification and redacted UIA diagnostics.
+
 ### Real-time listening
 
 ```python

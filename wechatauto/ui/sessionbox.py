@@ -6,7 +6,6 @@ from wechatauto.param import (
 )
 from wechatauto.languages import MENU_OPTIONS, get_lang
 from wechatauto.ui.component import Menu
-from wechatauto.utils.win32 import SetClipboardText
 from wechatauto.logger import wxlog
 import time
 from typing import (
@@ -26,9 +25,13 @@ class SessionBox:
         self.init()
 
     def init(self):
+        from wechatauto.uia_driver import _layout
+        anchors, stats = _layout(self.root.control, diagnostic=True)
         self.searchbox = self.control.GroupControl(ClassName="mmui::XSearchField").EditControl()
         self.session_list = self.control.GroupControl(ClassName="mmui::ChatSessionList").\
             ListControl(ClassName="mmui::XTableView", Name="会话")
+        if not stats['truncated'] and 'session_list' in anchors:
+            self.session_list = anchors['session_list']
         self.search_content = self.parent.control.WindowControl(ClassName="mmui::SearchContentPopover")
 
     def roll_up(self, n: int = 5):
@@ -39,83 +42,67 @@ class SessionBox:
         self.control.MiddleClick()
         self.control.WheelDown(wheelTimes=n)
 
+    def _driver(self):
+        from wechatauto.uia_driver import WeChatUIA
+        root = self.root.control
+        driver = WeChatUIA(hwnd=root.NativeWindowHandle)
+        if (not driver._bound_pid or driver._bound_pid != self.root.pid
+                or root.ProcessId != self.root.pid):
+            return None
+        return driver
+
     def get_session(self) -> List['SessionElement']:
-        if self.session_list.Exists(0):
-            return [SessionElement(i, self) for i in self.session_list.GetChildren()]
-        else:
+        from wechatauto.uia_driver import _walk_controls
+        if not self.session_list.Exists(0):
             return []
+        stats = {}
+        rows = [SessionElement(c, self) for c, d in _walk_controls(
+            self.session_list, 2, stats=stats, deadline=time.monotonic()+2)
+            if d and c.ClassName == 'mmui::ChatSessionCell']
+        return [] if stats['truncated'] else rows
 
-    def search(
-            self,
-            keywords: str,
-            force: bool = False,
-            force_wait: Union[float, int] = 0.5
-        ):
-        self.searchbox.RightClick()
-        SetClipboardText(keywords)
-        menu = Menu(self)
-        menu.select('粘贴')
-        self.searchbox.MiddleClick()
-
-        search_result = self.search_content.ListControl()
-
+    def search(self, keywords: str, force: bool = False, force_wait: Union[float, int] = 0.5):
+        if WxParam.BACKGROUND_SEND or not keywords.strip():
+            return []
+        driver = self._driver()
+        if driver is None or not driver.ensure_window():
+            return []
+        driver.back_to_chat_tab()
+        box = driver._search_box(driver._win, expand=True)
+        if box is None or not driver._set_text(box, keywords):
+            return []
         if force:
             time.sleep(force_wait)
+        return [SearchResultElement(r['cell']) for r in driver._collect_results(keywords)]
 
-        return [SearchResultElement(i) for i in search_result.GetChildren()]
-
-    def switch_chat(
-        self,
-        keywords: str,
-        exact: bool = True,
-        force: bool = False,
-        force_wait: Union[float, int] = 0.5
-    ):
-        wxlog.debug(f"切换聊天窗口: {keywords}, {exact}, {force}, {force_wait}")
-        search_box = self.search_content.ListControl()
-        search_result = self.search(keywords, force, force_wait)
-        t0 = time.time()
-        while time.time() - t0 < WxParam.SEARCH_CHAT_TIMEOUT:
-            results = []
-            search_result_items = search_box.GetChildren()
-            for search_result_item in search_result_items:
-                text: str = search_result_item.Name
-                if exact:
-                    if text == keywords:
-                        search_result_item.Click()
-                        return keywords
-                    elif (
-                        ' 微信号: ' in text
-                        and (split := text.split(' 微信号: '))[-1].lower() == keywords.lower()
-                    ):
-                        search_result_item.Click()
-                        return split[0]
-                    elif (
-                        ' 昵称: ' in text
-                        and (split := text.split(' 昵称: '))[-1].lower() == keywords.lower()
-                    ):
-                        search_result_item.Click()
-                        return split[0]
-                else:
-                    if keywords in text:
-                        search_result_item.Click()
-                        return text
-
-        if self.search_content.Exists(0):
-            self.control.MiddleClick()
+    def switch_chat(self, keywords: str, exact: bool = True, force: bool = False,
+                    force_wait: Union[float, int] = 0.5):
+        driver = self._driver()
+        if driver is None or not driver.open_chat(keywords):
+            return None
+        if force:
+            time.sleep(force_wait)
+        if not WxParam.BACKGROUND_SEND:
+            self.root._chat_api.init()
+        return getattr(driver, '_selected_name', None) or keywords
 
     def open_separate_window(self, name: str):
-        wxlog.debug(f"打开独立窗口: {name}")
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式不打开新窗口')
         realname = self.switch_chat(name)
         if not realname:
             return WxResponse.failure('未找到会话')
-        time.sleep(0.3)
-        while True:
-            session = [i for i in self.get_session() if uia.IsElementInWindow(self.session_list, i.control)][0]
-            if session.content.startswith(realname):
-                break
-        session.double_click()
-        return WxResponse.success(data={'nickname': realname})
+        deadline = time.monotonic() + WxParam.SEARCH_CHAT_TIMEOUT
+        while time.monotonic() < deadline:
+            matches = [row for row in self.get_session() if row.name.strip() == realname
+                       and uia.IsElementInWindow(self.session_list, row.control)]
+            if len(matches) > 1:
+                return WxResponse.failure('存在同名会话，未打开窗口')
+            if matches:
+                matches[0].double_click()
+                return WxResponse.success(data={'nickname': realname})
+            time.sleep(.1)
+        return WxResponse.failure('等待目标会话行超时')
 
     def go_top(self):
         wxlog.debug("回到会话列表顶部")

@@ -26,6 +26,7 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
+from functools import wraps
 from typing import (
     Callable,
     TYPE_CHECKING,
@@ -42,6 +43,16 @@ from wechatauto.utils.lock import uilock
 
 if TYPE_CHECKING:
     from wechatauto.msgs.base import Message
+
+
+def _foreground_only(func):
+    """这些操作必须打开交互菜单，在获取可能置前微信的 UIA 实例之前拦截。"""
+    @wraps(func)
+    def checked(*args, **kwargs):
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式仅向已打开的会话发送文字，请在前台模式执行此操作')
+        return func(*args, **kwargs)
+    return checked
 
 
 def _find_descendant(control, predicate, max_depth: int = 12):
@@ -349,6 +360,7 @@ class Chat:
         self._db = db or WeChatDB()
         self._wxid = _resolve_wxid(self._db, self.who)
         self._last_seq: Optional[int] = None
+        self._last_ids = set()  # 同一个排序号可以对应多个分片的多条消息
 
     def __repr__(self):
         return f'<{PROJECT_NAME} - {self.__class__.__name__} object("{self.who}")>'
@@ -373,12 +385,13 @@ class Chat:
         self._gui.bring_to_front()
 
     @uilock
+    @_foreground_only
     def VoiceCall(self, who: str = None, video: bool = False) -> WxResponse:
         """发起语音/视频通话。
 
         Args:
             who: 通话对象，不指定则使用当前聊天对象
-            video: True 尝试视频通话（当前版本未暴露视频按钮，通常失败）
+            video: True 在所属菜单内选择视频通话，找不到对应菜单项则失败。
 
         Returns:
             WxResponse
@@ -392,6 +405,7 @@ class Chat:
         return WxResponse.success(f'已发起通话：{target}')
 
     @uilock
+    @_foreground_only
     def Poke(self, who: str = None) -> WxResponse:
         """对联系人发起「拍一拍」（右键头像 → 点击拍一拍）。
 
@@ -410,6 +424,7 @@ class Chat:
         return WxResponse.success(f'已对 {target} 拍一拍')
 
     @uilock
+    @_foreground_only
     def RecallLastMessage(self, who: str = None) -> WxResponse:
         """撤回当前会话最近一条自己发送的消息。
 
@@ -428,6 +443,7 @@ class Chat:
         return WxResponse.success(f'已撤回对 {target} 发送的最近一条消息')
 
     @uilock
+    @_foreground_only
     def ForwardVoiceMessage(
             self,
             who: str = None,
@@ -550,7 +566,7 @@ class Chat:
         Args:
             msg: 消息内容
             who: 发送对象，不指定则发送给当前聊天对象
-            clear: 是否发送前清空编辑框（GUI 路径恒清理）
+            clear: 兼容参数。4.2 聊天面板遇到已有草稿会停止，避免覆盖。
             at: @对象（支持 str 或 list）
             exact: 是否精确匹配会话名
             strict_readback: 可选严格回读；None 用 WxParam.SEND_STRICT_READBACK
@@ -586,10 +602,13 @@ class Chat:
         """
         target = who or self.who
         if isinstance(filepath, (list, tuple)):
-            result = None
+            if not filepath:
+                return WxResponse.failure('文件列表为空')
             for p in filepath:
                 result = self._gui.send_file(p, target)
-            return result or WxResponse.failure('文件列表为空')
+                if not result:
+                    break
+            return result
         return self._gui.send_file(filepath, target)
 
     # -- 读取 -------------------------------------------------------------
@@ -622,32 +641,49 @@ class Chat:
         **实际取回**的最后一条，不会跳过中间消息。max_backlog 为保护上限，
         若因上限截断，下次调用会从断点继续拉取。
         """
-        latest = self._db.get_messages(self._wxid, limit=1)
-        current = latest[0]['sort_seq'] if latest else 0
+        def identity(row):
+            return row.get('shard', ''), row['local_id']
+
         if self._last_seq is None:
-            self._last_seq = current
-            return []
-        if current <= self._last_seq:
+            size = 200
+            latest = self._db.get_messages(self._wxid, limit=size)
+            current = latest[0]['sort_seq'] if latest else 0
+            # 首次调用只记住当前批次。极少数同号记录跨页时，继续读到上一批为止。
+            seen = set()
+            while latest:
+                before = len(seen)
+                seen.update(identity(r) for r in latest if r['sort_seq'] == current)
+                if len(latest) < size or len(seen) == before or latest[-1]['sort_seq'] != current:
+                    break
+                latest = self._db.get_messages(self._wxid, limit=size, offset=len(seen))
+            self._last_seq, self._last_ids = current, seen
             return []
         rows: List[dict] = []
-        since = self._last_seq
-        batch_sz = 200
+        since, seen = self._last_seq, self._last_ids.copy()
         while len(rows) < max_backlog:
-            batch = self._db.get_new_messages(self._wxid, since_seq=since, limit=batch_sz)
-            if not batch:
-                break
-            rows.extend(batch)
-            since = batch[-1]['sort_seq']
-            if len(batch) < batch_sz:
+            # 接口只返回严格大于 since_seq 的行。把上次末批再取一次，按分片和行号去重。
+            limit = len(seen) + min(200, max_backlog - len(rows))
+            batch = self._db.get_new_messages(self._wxid, since_seq=since - 1, limit=limit)
+            previous = len(rows)
+            for row in batch:
+                if row['sort_seq'] < since:
+                    continue
+                if row['sort_seq'] > since:
+                    since, seen = row['sort_seq'], set()
+                key = identity(row)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(row)
+                    if len(rows) >= max_backlog:
+                        break
+            if len(rows) == previous or len(batch) < limit:
                 break
         if not rows:
             return []
-        if max_backlog and len(rows) > max_backlog:
-            rows = rows[:max_backlog]
-        # 水位只推进到实际取回的最后一条（而非数据库最新位置）
-        self._last_seq = rows[-1]['sort_seq']
         self_wxid = self._db.get_self_info()['username']
-        return [_db_row_to_message(r, self, self_wxid, self._db) for r in rows]
+        messages = [_db_row_to_message(r, self, self_wxid, self._db) for r in rows]
+        self._last_seq, self._last_ids = since, seen
+        return messages
 
     def GetMessageById(self, msg_id) -> Optional['Message']:
         """根据消息 local_id 获取消息实例。"""
@@ -980,6 +1016,7 @@ class WeChat(Chat, Listener):
                  skipped=res['skipped'], names=names))
 
     @uilock
+    @_foreground_only
     def SendToLabel(self, text: str, label: str, members=None,
                     dry_run: bool = False, limit: int = None,
                     verify: bool = True) -> WxResponse:
@@ -1102,6 +1139,7 @@ class WeChat(Chat, Listener):
         return r
 
     @uilock
+    @_foreground_only
     def ForwardMessage(self, to, chat: str = None, match: str = None,
                        dry_run: bool = False, chunk: int = None,
                        verify: bool = True, text: str = None) -> WxResponse:
@@ -1137,6 +1175,7 @@ class WeChat(Chat, Listener):
         return self._forward_response(r, dry_run, len(names))
 
     @uilock
+    @_foreground_only
     def ForwardFavorite(self, to, match: str = None, index: int = 0,
                         scroll: int = 0, dry_run: bool = False,
                         chunk: int = None, verify: bool = True) -> WxResponse:
@@ -1200,6 +1239,7 @@ class WeChat(Chat, Listener):
             + (f"，跳过 {len(r['skipped'])} 人" if r.get('skipped') else ""), r)
 
     @uilock
+    @_foreground_only
     def ForwardToLabel(self, label: str, chat: str = None, match: str = None,
                        dry_run: bool = True, limit: int = None,
                        chunk: int = None, verify: bool = True,
@@ -1298,7 +1338,10 @@ class WeChat(Chat, Listener):
         """确保 UIA 树被热激活并返回主窗口封装，失败返回 None。"""
         from wechatauto.logger import wxlog as _wxlog
         if self._moment_api is not None:
-            return self._moment_api
+            if (self._moment_api.HWND == self._gui.main_hwnd
+                    and self._moment_api.pid == self._gui.pid):
+                return self._moment_api
+            self._moment_api = None
         try:
             uia_eng = self._gui._get_uia()
             if uia_eng is None:
@@ -1405,11 +1448,9 @@ class WeChat(Chat, Listener):
                 # 页面切换会重排控件树：每次探测都重新锚定根节点，
                 # 复用导航前的旧引用会撞 COMError 被 _find_descendant 吞掉而假报「没有时间线」。
                 fresh = _uia.ControlFromHandle(hwnd) or root
-                tl = _find_descendant(fresh, lambda c: getattr(c, 'ClassName', '') == 'mmui::TimeLineListView', max_depth=30)
-                if tl is not None:
-                    return True
-                sc = _find_descendant(fresh, lambda c: getattr(c, 'ClassName', '') == 'mmui::SNSContentView', max_depth=30)
-                return sc is not None
+                from wechatauto.uia_driver import _find_timeline
+                return (fresh.NativeWindowHandle == hwnd and fresh.ProcessId == mw.pid
+                        and _find_timeline(fresh) is not None)
             except Exception as exc:
                 wxlog.debug(f'朋友圈控件探测失败：{exc!r}')
                 return False
@@ -1718,18 +1759,14 @@ class WeChat(Chat, Listener):
             str: 成功时返回会话显示名，失败返回 None
         """
         chat = Chat(who, self._gui, self._db)
-        self._gui.open_chat(chat.who)
-        if self._gui.get_input_box():
-            self._current_chat = chat
-            self.who = chat.who
-            self._wxid = chat._wxid
-            return chat.who
-        self._gui.open_chat(chat.who)
-        if self._gui.get_input_box():
-            self._current_chat = chat
-            self.who = chat.who
-            self._wxid = chat._wxid
-            return chat.who
+        for _ in range(2):
+            if not self._gui.open_chat(chat.who):
+                return None
+            if WxParam.BACKGROUND_SEND or self._gui.get_input_box():
+                self._current_chat = chat
+                self.who = chat.who
+                self._wxid = chat._wxid
+                return chat.who
         return None
 
     # -- 消息读取（委托给当前打开的会话）----------------------------------
@@ -1759,20 +1796,57 @@ class WeChat(Chat, Listener):
         """获取当前打开会话的最后一条消息。"""
         return self._cur().GetLastMessage()
 
+    def _chat_windows(self, who=None, uia=None):
+        """只枚举同进程的独立聊天窗，不置前，不把同名的记录窗当作聊天。"""
+        from wechatauto.uia_driver import CHAT_WINDOW_CLASSES, WeChatUIA
+        if uia is None:
+            uia = WeChatUIA(hwnd=self._gui.main_hwnd)
+        matches = []
+        for w in self._list_top_windows():
+            h = w['hwnd']
+            if (h == self._gui.main_hwnd or not w['cls'].startswith('Qt')
+                    or not w['title'] or (who is not None and w['title'] != who)):
+                continue
+            try:
+                root = uia._anchor(h)
+                if (root is not None and root.ClassName in CHAT_WINDOW_CLASSES
+                        and int(root.NativeWindowHandle) == h and root.ProcessId == self._gui.pid
+                        and root.Name == w['title']):
+                    matches.append((w['title'], h, root))
+            except Exception:
+                continue
+        return matches
+
+    def _bound_chat(self, who, hwnd):
+        # use_window 会重置定位及发送缓存，子窗口不能共用主窗的可变状态。
+        from copy import copy
+        gui = copy(self._gui)
+        if not gui.use_window(hwnd) or gui.pid != self._gui.pid:
+            return None
+        gui._fixed_window = True
+        gui._uia_window_kind = (hwnd, 'chat')
+        return Chat(who, gui, self._db)
+
     def GetSubWindow(self, nickname: str) -> Optional['Chat']:
-        """获取子窗口实例（GUI 模式下返回对应 Chat 对象）。"""
-        chat = Chat(nickname, self._gui, self._db)
+        """优先返回真实独立窗，普通模式保留旧版已知联系人代理。"""
+        matches = self._chat_windows(nickname)
+        if matches:
+            return self._bound_chat(nickname, matches[0][1]) if len(matches) == 1 else None
+        if WxParam.BACKGROUND_SEND:
+            return None
+        if nickname in ('filehelper', '文件传输助手'):
+            return Chat(nickname, self._gui, self._db)
         try:
-            hits = self._db.search_contact(nickname)
+            hits = [h for h in self._db.search_contact(nickname)
+                    if nickname in (h.get('username'), h.get('remark'), h.get('nick_name'))]
         except Exception:
-            hits = []
-        if hits or nickname in ('filehelper', '文件传输助手'):
-            return chat
-        return None
+            return None
+        return Chat(nickname, self._gui, self._db) if len(hits) == 1 else None
 
     def GetAllSubWindow(self) -> List['Chat']:
-        """获取所有子窗口实例（GUI 模式下无独立子窗口，返回空列表）。"""
-        return []
+        """列出当前账号的独立聊天窗口，保留各自的窗口绑定。"""
+        return [chat for name, hwnd, _ in self._chat_windows()
+                if (chat := self._bound_chat(name, hwnd)) is not None]
 
     # -- 独立聊天窗（wxauto4 式）-------------------------------------------
 
@@ -1786,6 +1860,8 @@ class WeChat(Chat, Listener):
         ctypes.windll.user32.GetWindowThreadProcessId(
             ctypes.c_void_p(self._gui.main_hwnd), ctypes.byref(pid))
         target_pid = pid.value
+        if not target_pid or target_pid != self._gui.pid:
+            return []
 
         @ctypes.WINFUNCTYPE(ctypes.c_bool, w.HWND, w.LPARAM)
         def cb(h, _l):
@@ -1812,14 +1888,19 @@ class WeChat(Chat, Listener):
         """
         import time as _t
 
-        # 已开着的独立窗（顶层、非主窗、标题恰为 who）直接复用
-        for w in self._list_top_windows():
-            if w["hwnd"] != self._gui.main_hwnd and w["title"] == who:
-                return w["hwnd"]
-
+        if WxParam.BACKGROUND_SEND:
+            opened = self._chat_windows(who)
+            return opened[0][1] if len(opened) == 1 else None
         uia = self._gui._get_uia()
         if uia is None:
             return None
+
+        def matching_windows():
+            return [h for _, h, _ in self._chat_windows(who, uia)]
+
+        opened = matching_windows()
+        if opened:
+            return opened[0] if len(opened) == 1 else None
         if not uia.ensure_window():
             return None
         # 先把会话在主窗打开：行被选中/置顶后才接受双击（未激活的行双击偶发无效）
@@ -1830,45 +1911,36 @@ class WeChat(Chat, Listener):
         main = uia._find_main()
         if main is None:
             return None
-        # 会话列表行：aid = session_item_<who>
-        import uiautomation as _uia
-        cell = None
-        for c, _d in _uia.WalkControl(main, maxDepth=20):
-            if (c.AutomationId or "") == f"session_item_{who}":
-                cell = c
-                break
+        cell = uia._session_row(who)
         if cell is None:
             wxlog.debug("独立窗：会话列表里找不到 %r 的行", who)
             return None
         r = cell.BoundingRectangle
         cx = int(r.left + (r.right - r.left) * 0.6)   # 消息预览区，点头像无效
         cy = int((r.top + r.bottom) // 2)
-        before = {w["hwnd"] for w in self._list_top_windows()}
+        if matching_windows():
+            return None
         # 定位、处理渲染层和前后等待只做一次，避免两次单击的等待叠加。
         uia._click_at(cx, cy, double=True)
         deadline = _t.time() + timeout
         while _t.time() < deadline:
-            for w in self._list_top_windows():
-                if w["hwnd"] not in before and w["title"] == who \
-                        and w["cls"].startswith("Qt"):
-                    return w["hwnd"]
+            opened = matching_windows()
+            if opened:
+                return opened[0] if len(opened) == 1 else None
             _t.sleep(0.25)
         # 双击未开窗时，回退到会话行右键菜单的「独立窗口显示」。
-        uia.ensure_materialized(force=True)
-        main = uia._find_main()
-        if main is None:
-            wxlog.debug("独立窗：双击无效且树重物化失败")
+        # 等待期间置顶、未读消息都会让行位置变化，不能复用双击时的坐标。
+        if uia._find_main() is None:
             return None
-        uia._set_cursor(cx, cy)
+        cell = uia._session_row(who)
+        if cell is None:
+            return None
+        r = cell.BoundingRectangle
+        uia._set_cursor(int(r.left + (r.right - r.left) * 0.6), int((r.top + r.bottom) // 2))
         _t.sleep(0.2)
         uia._right_click()
         _t.sleep(1.4)
-        menu_item = None
-        for c, _d in _uia.WalkControl(main, maxDepth=22):
-            if (c.ClassName or "") == "mmui::XMenuView" \
-                    and (c.Name or "").strip() == "独立窗口显示":
-                menu_item = c
-                break
+        menu_item = uia._uia_find_menu_item('独立窗口显示')
         if menu_item is None:
             wxlog.debug("独立窗：右键菜单里没有「独立窗口显示」")
             return None
@@ -1876,10 +1948,9 @@ class WeChat(Chat, Listener):
         uia._click_at(int((mr.left + mr.right) // 2), int((mr.top + mr.bottom) // 2))
         deadline = _t.time() + timeout
         while _t.time() < deadline:
-            for w in self._list_top_windows():
-                if w["hwnd"] not in before and w["title"] == who \
-                        and w["cls"].startswith("Qt"):
-                    return w["hwnd"]
+            opened = matching_windows()
+            if opened:
+                return opened[0] if len(opened) == 1 else None
             _t.sleep(0.25)
         wxlog.debug("独立窗：右键菜单后 %ss 内没出现标题为 %r 的窗口", timeout, who)
         return None
@@ -1898,45 +1969,30 @@ class WeChat(Chat, Listener):
         if hwnd is None:
             wxlog.debug("ChatWindow：打不开 %r 的独立窗", who)
             return None
-        gui = self._gui
-        if not gui.use_window(hwnd):
-            wxlog.debug("ChatWindow：GUI 重绑到独立窗 %s 失败", hwnd)
-            return None
-        return Chat(who, gui, self._db)
+        return self._bound_chat(who, hwnd)
 
     def CloseChatWindow(self, who: str) -> bool:
-        """关掉 ``who`` 的独立聊天窗（Alt+F4；窗口级的合成关闭消息 4.2.0 不吃）。
-
-        Alt+F4 打到**当前前台窗口**上——切不到目标前台时绝不能盲发，
-        否则会把 Alt+F4 送进用户正在用的窗口（实测会把别的应用关掉）。
-        校验失败重试三次（ALT 辅助 SetForegroundWindow），仍失败则返回
-        False 并由调用方决定，不降级到别的关闭手段。
-        """
-        import ctypes
-        import time as _t
-        user32 = ctypes.windll.user32
-        for w in self._list_top_windows():
-            if w["hwnd"] != self._gui.main_hwnd and w["title"] == who:
-                hwnd = w["hwnd"]
-                for attempt in range(3):
-                    user32.keybd_event(0x12, 0, 0, 0)   # ALT tap 解前台锁
-                    _t.sleep(0.05)
-                    user32.keybd_event(0x12, 0, 2, 0)
-                    user32.SetForegroundWindow(hwnd)
-                    _t.sleep(0.5)
-                    if user32.GetForegroundWindow() == hwnd:
-                        user32.keybd_event(0x12, 0, 0, 0)   # ALT down
-                        user32.keybd_event(0x73, 0, 0, 0)   # F4 down
-                        _t.sleep(0.06)
-                        user32.keybd_event(0x73, 0, 2, 0)   # F4 up
-                        user32.keybd_event(0x12, 0, 2, 0)   # ALT up
-                        _t.sleep(1.2)
-                        if not user32.IsWindow(hwnd):
-                            return True
-                wxlog.warning("CloseChatWindow：%s 的独立窗拿不到前台，Alt+F4 未发送"
-                              "（避免误关别的窗口）", who)
+        """只请求唯一匹配的独立窗口自身关闭，避免全局 Alt+F4 误关其他应用。"""
+        if WxParam.BACKGROUND_SEND or not who:
+            return False
+        matches = self._chat_windows(who)
+        if not matches:
+            return True
+        if len(matches) != 1:
+            return False
+        _, hwnd, root = matches[0]
+        user32 = self._gui._input._user32
+        try:
+            if self._gui._get_pid(hwnd) != self._gui.pid or root.Name != who:
                 return False
-        return True
+            root.GetWindowPattern().Close()
+            for _ in range(12):
+                if not user32.IsWindow(hwnd) or self._gui._get_pid(hwnd) != self._gui.pid:
+                    return True
+                time.sleep(.1)
+        except Exception:
+            return False
+        return False
 
     # -- 路径 / 生命周期 ---------------------------------------------------
 

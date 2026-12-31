@@ -232,6 +232,7 @@ def t_verify() -> None:
 
     def row(content, seq, lid=1, sender=2):
         return {"content": content, "sort_seq": seq, "local_id": lid,
+                "sender_username": "wxid_target" if sender == 2 else "other",
                 "sender_id": sender, "type": "文本"}
 
     class FakeDB:

@@ -3,22 +3,11 @@ from wechatauto.param import (
     WxParam,
     WxResponse,
 )
-from wechatauto.utils.win32 import (
-    SetClipboardFiles,
-    SetClipboardData,
-    SetClipboardText
-)
-from wechatauto.ui.component import (
-    Menu
-)
-from wechatauto.logger import wxlog
 from .base import (
     BaseUISubWnd
 )
 from wechatauto.msgs.msg import parse_msg
 
-import time
-import os
 import re
 from typing import Iterable, Optional, Sequence, Tuple, Union
 
@@ -57,10 +46,11 @@ class ChatBox(BaseUISubWnd):
 
     @property
     def who(self):
-        if hasattr(self, '_who'):
-            return self._who
-        self._who = self.editbox.Name
-        return self._who
+        from wechatauto.uia_driver import CHAT_WINDOW_CLASSES, _clean_chat_name
+        root = self.root.control
+        if root.ClassName in CHAT_WINDOW_CLASSES:
+            return root.Name
+        return _clean_chat_name(self.editbox.Name)
 
     def get_info(self):
         chat_info = {}
@@ -102,85 +92,81 @@ class ChatBox(BaseUISubWnd):
             self.editbox.MiddleClick()
 
     def init(self):
-        self.msgbox = self.control.GroupControl(ClassName="mmui::MessageView").ListControl()
-        self.editbox = self.control.EditControl(ClassName="mmui::ChatInputField")
-        self.sendbtn = self.control.ButtonControl(Name=self._lang('发送(S)'))
+        from wechatauto.uia_driver import _layout
+        anchors, stats = _layout(self.root.control, diagnostic=True)
+        if stats['truncated'] or stats['ambiguous']:
+            anchors = {}
+        self.msgbox = (anchors.get('message_list') or
+                       self.control.GroupControl(ClassName="mmui::MessageView").ListControl())
+        self.editbox = anchors.get('chat_input') or self.control.EditControl(ClassName="mmui::ChatInputField")
+        self.sendbtn = anchors.get('send_button') or self.control.ButtonControl(Name=self._lang('发送(S)'))
         self.tools = self.control.ToolBarControl()
         self._empty = False
         if (cid := self.id) and cid not in USED_MSG_IDS:
-            USED_MSG_IDS[self.id] = tuple((i.runtimeid for i in self.msgbox.GetChildren()))
-            if not USED_MSG_IDS[cid]:
+            self._update_used_msg_ids()
+            if not USED_MSG_IDS.get(cid):
                 self._empty = True
 
     def clear_edit(self):
+        if WxParam.BACKGROUND_SEND:
+            return False
         self._show()
         self.editbox.Click()
         self.editbox.SendKeys('{Ctrl}a', waitTime=0)
         self.editbox.SendKeys('{DELETE}')
 
+    def _bound_gui(self):
+        from wechatauto.guia import WeChatGUI
+        from wechatauto.uia_driver import CHAT_WINDOW_CLASSES, MAIN_CLASSES, WeChatUIA
+        root = self.root.control
+        hwnd, pid = root.NativeWindowHandle, self.root.pid
+        if (not hwnd or not pid or root.ProcessId != pid
+                or root.ClassName not in MAIN_CLASSES + CHAT_WINDOW_CLASSES
+                or WeChatUIA._pid_from_hwnd(hwnd) != pid):
+            return None
+        gui = getattr(self, '_gui', None)
+        if gui is None or gui.main_hwnd != hwnd or gui.pid != pid:
+            gui = self._gui = WeChatGUI(hwnd=hwnd)
+        return gui if gui.pid == pid else None
+
     def send_text(self, content: str):
-        self._show()
-        t0 = time.time()
-        while True:
-            if time.time() - t0 > 10:
-                return WxResponse.failure(f'Timeout --> {self.who} - {content}')
-            SetClipboardText(content)
-            self._activate_editbox()
-            self.editbox.SendKeys('{Ctrl}v')
-            if self.editbox.GetValuePattern().Value.replace('￼', '').strip():
-                break
-            self.editbox.SendKeys('{Ctrl}v')
-            if self.editbox.GetValuePattern().Value.replace('￼', '').strip():
-                break
-            self.editbox.RightClick()
-            menu = Menu(self)
-            menu.select('粘贴')
-            if self.editbox.GetValuePattern().Value.replace('￼', '').strip():
-                break
-        t0 = time.time()
-        while self.editbox.GetValuePattern().Value:
-            if time.time() - t0 > 10:
-                return WxResponse.failure(f'Timeout --> {self.who} - {content}')
-            self._activate_editbox()
+        return self.send_msg(content)
 
-            self.sendbtn.Click()
-            if not self.editbox.GetValuePattern().Value:
-                return WxResponse.success(f"success")
-            elif not self.editbox.GetValuePattern().Value.replace('￼', '').strip():
-                return self.send_text(content)
-
-    def send_msg(self, content: str, clear: bool = True, at=None):
-        wxlog.debug(f"发送消息: {content}")
+    def send_msg(self, content: str, clear: bool = True, at=None, *, who=None):
+        """同主入口共用会话、草稿和单次提交检查，不在发送前无条件清空。"""
         if not content and not at:
-            return WxResponse.failure(f"`content` and `at` can't be empty at the same time")
+            return WxResponse.failure('消息内容和 @ 目标不能同时为空')
+        gui = self._bound_gui()
+        if gui is None:
+            return WxResponse.failure('聊天窗口绑定已失效')
+        return gui.at_member(at, content, who) if at else gui.send_msg(content, who)
 
-        if clear:
-            self.clear_edit()
-        if at:
-            self.input_at(at)
-
-        return self.send_text(content)
-
-    def send_file(self, file_path):
-        wxlog.debug(f"发送文件: {file_path}")
-        if isinstance(file_path, str):
-            file_path = [file_path]
-        file_path = [os.path.abspath(f) for f in file_path]
-
-        self.clear_edit()
-
-        SetClipboardFiles(file_path)
-        self.editbox.SendKeys('{Ctrl}v')
-        self.sendbtn.Click()
+    def send_file(self, file_path, *, who=None):
+        paths = file_path if isinstance(file_path, (list, tuple)) else [file_path]
+        if not paths:
+            return WxResponse.failure('文件列表为空')
+        gui = self._bound_gui()
+        if gui is None:
+            return WxResponse.failure('聊天窗口绑定已失效')
+        for path in paths:
+            result = gui.send_file(path, who)
+            if not result:
+                break
+        return result
 
     def input_at(self, at_list):
+        if WxParam.BACKGROUND_SEND:
+            return WxResponse.failure('后台模式不打开群成员菜单')
         if isinstance(at_list, str):
             at_list = [at_list]
         self._activate_editbox()
         for friend in at_list:
             self.editbox.SendKeys('@' + friend.replace(' ', ''))
             atmenu = AtMenu(self)
-            atmenu.select(friend)
+            result = atmenu.select(friend)
+            if not result:
+                return result
+        return WxResponse.success()
 
     def get_msgs(self):
         if self.msgbox.Exists(0):
@@ -194,7 +180,7 @@ class ChatBox(BaseUISubWnd):
     def get_new_msgs(self):
         if not self.msgbox.Exists(0):
             return []
-        msg_controls = self.msgbox.GetChildren()
+        msg_controls = self._iter_message_controls()
         now_msg_ids = tuple((i.runtimeid for i in msg_controls))
         current_msg_count = len(now_msg_ids)
 
@@ -282,10 +268,7 @@ class ChatBox(BaseUISubWnd):
             USED_MSG_IDS[self.id] = tuple()
             LAST_MSG_COUNT[self.id] = 0
             return
-        msg_controls = [
-            ctrl for ctrl in self.msgbox.GetChildren()
-            if ctrl.ControlTypeName == 'ListItemControl'
-        ]
+        msg_controls = self._iter_message_controls()
         if not msg_controls:
             USED_MSG_IDS[self.id] = tuple()
             LAST_MSG_COUNT[self.id] = 0
@@ -296,11 +279,11 @@ class ChatBox(BaseUISubWnd):
     def _iter_message_controls(self) -> Iterable[uia.Control]:
         if not self.msgbox.Exists(0):
             return []
-        return [
-            ctrl
-            for ctrl in self.msgbox.GetChildren()
-            if ctrl.ControlTypeName == 'ListItemControl'
-        ]
+        from wechatauto.uia_driver import _walk_controls
+        stats = {}
+        controls = [c for c, depth in _walk_controls(self.msgbox, 1, stats=stats)
+                    if depth and c.ControlTypeName == 'ListItemControl']
+        return [] if stats['truncated'] else controls
 
     def _normalize_msg_id(self, msg_id: Union[Sequence[int], str, None]) -> Optional[str]:
         """将用户传入的消息ID归一化为 runtimeid 字符串形式。
@@ -376,25 +359,15 @@ class AtMenu(BaseUISubWnd):
             self.root._chat_api.editbox.SendKeys('{BACK}')
 
     def select(self, friend):
-        friend_ = friend.replace(' ', '')
-        if self.exists():
-            ateles = self.control.ListControl().GetChildren()
-            if len(ateles) == 1:
-                ateles[0].Click()
-                return WxResponse.success()
-
-            else:
-                atele = self.control.ListItemControl(Name=friend)
-                if atele.Exists(0):
-                    uia.RollIntoView(self.control, atele)
-                    atele.Click()
-                    return WxResponse.success()
-                else:
-                    self.clear(friend_)
-                    return WxResponse.failure('@对象不存在')
-        else:
-            self.clear(friend_)
-            return WxResponse.failure('@选择窗口不存在')
+        from wechatauto._uia_send import _mention_row, SendError
+        if WxParam.BACKGROUND_SEND or not self.exists():
+            return WxResponse.failure('@选择窗口不可用')
+        try:
+            row = _mention_row(self.control, friend)
+        except SendError as exc:
+            return WxResponse.failure(str(exc))
+        row.Click()
+        return WxResponse.success()
 
     def list(self):
         return [AtEle(i) for i in self.control.ListControl().GetChildren()]

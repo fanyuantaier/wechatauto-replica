@@ -383,17 +383,61 @@ lis.start(); ...; lis.stop()
 
 ## 5. 发送消息 / Sending Messages
 
+### Windows 微信 4.2.2.13 后台文字 / Background text
+
+先在微信打开「文件传输助手」，留空输入框，再最小化到任务栏或切到其他应用。
+桌面须解锁，微信须提供可读的 UIA 控件。多个主窗请用 `WeChatGUI(hwnd=...)` 指定目标窗口。
+
+Open File Transfer, leave the editor empty and switch to another app on the unlocked desktop.
+The target must already be open and expose its UIA controls. Pass an explicit `hwnd` if several accounts are open.
+
+```python
+from wechatauto.guia import WeChatGUI
+from wechatauto.param import WxParam
+
+previous = WxParam.BACKGROUND_SEND
+try:
+    WxParam.BACKGROUND_SEND = True
+    gui = WeChatGUI()
+    result = gui.send_msg("第一行 🐋\n第二行", who="filehelper", verify=False)
+    print(result["message"])
+finally:
+    WxParam.BACKGROUND_SEND = previous
+```
+
+- `BACKGROUND_SEND` 默认关闭，作用于整个进程。请在初始化前设置，避免并发切换。后台不搜索或切换会话。普通最小化时会短暂无激活还原窗口，结束时若用户未接管则再次最小化。隐藏到托盘时请先手动恢复。
+- 后台请一次调用 `send_msg`。旧的 `focus_input`、`input_text` 和 `click_send` 分步接口会返回 `False`。
+- 微信 4.2.2.13 处理粘贴的附件时可能抢焦点。后台会在粘贴前拒绝图片、GIF 和文件，也不打开 @、引用或转发菜单。需要这些操作时关闭后台模式，在前台操作期间暂停键鼠输入。
+- `verify=False` 下新版发送区的成功表示已提交且输入框已清空。`verify=True` 还要在目标会话读到本人新写入的匹配记录。两者都不代表对方已读。收到未确认或草稿提示后，请先检查会话，避免重复发送。
+
+This process-wide option defaults to `False`. A minimized window may briefly reappear without activation.
+Tray-hidden windows, switching chats, attachments and menu actions are unsupported in background mode.
+For images and GIFs, use foreground mode and keep the desktop idle. Check the chat before retrying an
+unconfirmed submission. Local database verification is optional and does not establish recipient read status.
+
+排查控件深度时可以只输出结构，避免分享标题、聊天正文或账号 ID。
+For diagnostics, share only control depths or a redacted tree.
+
+```python
+from wechatauto.uia_driver import WeChatUIA
+
+driver = WeChatUIA(hwnd=gui.main_hwnd)
+print(driver.describe_layout()["depths"])
+driver.dump(redact=True)
+```
+
 ### 5.1 快速函数 / Quick functions (guia)
 
 ```python
 from wechatauto.guia import (
-    quick_send, quick_send_file, quick_send_image, quick_reply,
+    quick_send, quick_send_file, quick_send_image, quick_reply, quick_quote,
 )
 
 quick_send("你好", "filehelper", verify=True)          # 文本，verify=True 从库回读确认
 quick_send_file(r"D:\report.pdf", "filehelper")         # 文件 / file
 quick_send_image(r"D:\photo.png", "filehelper")         # 图片 / image
-quick_reply("回复内容", "filehelper", 123)              # 回复某条消息 / reply
+quick_reply("回复内容", "filehelper")                    # 回复最近一条 / reply to latest
+quick_quote("收到", "filehelper", target_text="可见原文")  # 唯一可见匹配 / unique visible match
 ```
 
 ### 5.2 WeChat / Chat 对象（wxauto 风格 / wxauto-style）
@@ -401,12 +445,13 @@ quick_reply("回复内容", "filehelper", 123)              # 回复某条消息
 ```python
 from wechatauto import WeChat
 
-wc = WeChat()
-chat = wc.ChatWith("filehelper")          # 或 / or Chat("filehelper", wc._gui, wc._db)
+chat = WeChat()
+if not chat.ChatWith("filehelper"):       # 成功返回会话名 / returns the chat name
+    raise RuntimeError("无法确认会话")
 
 resp = chat.SendMsg("你好")                # 发送到当前会话 / send to current chat
-resp = chat.SendMsg("大家好", "群名", at=["@张三", "@李四"])  # 群聊 @ 成员 / group @members
 resp = chat.SendFiles([r"D:\a.pdf", r"D:\b.docx"])          # 多个文件 / multiple files
+# chat.SendMsg("大家好", group_username, at=["@张三", "@李四"])  # 群聊 @ 成员 / group @members
 ```
 
 ### 5.3 消息对象操作 / Message objects
@@ -437,14 +482,13 @@ chat.ForwardVoiceMessage(target="群名")    # 从当前会话提取语音转成
 
 ### 5.6 发送的验证机制（防误发）/ Anti-misdelivery verification
 
-`send_msg` 链路带**目标对象三重校验**（UIA 路径）/ triple target verification (UIA path)：
+新版 UIA 发送区会在写入和提交前核对绑定窗口、目标会话和输入框，拒绝覆盖已有草稿。
+`verify=True` 还会对照发送前的记录，只接受目标会话中新出现的本人匹配消息。
+若结果未确认，库不会自动重复提交。
 
-1. `open_chat` 打开后从 UIA 树读回输入框名称比对 / reads back input-box name after opening
-2. 发送前确认 `current_chat() == 目标` / confirms current chat is the target
-3. `verify=True` 时从数据库回读确认消息落库 / reads back from the DB to confirm
-
-**目标不在好友/会话列表时安全失败**，不会误发给当前打开的会话（区别于旧版 wxauto3）。
-**If the target isn't in your list, sending fails safely** — never falls back to the current chat.
+The UIA composer checks the bound window, target chat and editor before writing and submitting.
+It preserves existing drafts. With `verify=True` it also looks for a new matching outgoing record
+in the target chat. It does not resubmit a message when confirmation is missing.
 
 ---
 
@@ -1262,7 +1306,8 @@ UIA 客户端缓存）实测：**树只跟这个字节走**（写 1 ⇒ `mmui::M
 | `quick_send(text, who, verify)` | 发文本 / send text |
 | `quick_send_file(path, who)` | 发文件 / send file |
 | `quick_send_image(path, who)` | 发图片 / send image |
-| `quick_reply(text, who, msg_id)` | 回复消息 / reply to a message |
+| `quick_reply(text, who, verify=False)` | 回复最近消息 / reply to latest |
+| `quick_quote(text, who, target_text, verify=False)` | 按原文引用 / quote a visible message |
 
 ### 消息对象 / Message objects (msgs)
 
