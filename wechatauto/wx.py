@@ -543,6 +543,7 @@ class Chat:
             clear: bool = True,
             at: Union[str, List[str]] = None,
             exact: bool = False,
+            strict_readback: Optional[bool] = None,
         ) -> WxResponse:
         """发送消息。
 
@@ -552,14 +553,19 @@ class Chat:
             clear: 是否发送前清空编辑框（GUI 路径恒清理）
             at: @对象（支持 str 或 list）
             exact: 是否精确匹配会话名
+            strict_readback: 可选严格回读；None 用 WxParam.SEND_STRICT_READBACK
 
         Returns:
             WxResponse
         """
         target = who or self.who
         if at:
-            return self._gui.at_member(at, msg, target)
-        return self._gui.send_msg(msg, target)
+            if strict_readback is None:
+                return self._gui.at_member(at, msg, target)
+            return self._gui.at_member(at, msg, target, strict_readback=strict_readback)
+        if strict_readback is None:
+            return self._gui.send_msg(msg, target)
+        return self._gui.send_msg(msg, target, strict_readback=strict_readback)
 
     @uilock
     def SendFiles(
