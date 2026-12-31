@@ -2171,8 +2171,6 @@ class WeChatGUI:
                     len(text))
                 return False
             return True
-        if not self._pending_text_ok(pending):
-            return False
         # 只在内容确实不符时告警，不回显输入框正文（issue #90）
         if not ok:
             # 结构化诊断，不输出读回的正文（可能是输入框里的隐私草稿）。
