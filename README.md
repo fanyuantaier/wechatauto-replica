@@ -258,7 +258,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
   - Send safety hardening (#93, fixes #90): `at_member` stops on open-chat failure, `click_send` results propagated with "not submitted"/"attempted unconfirmed" distinction, @ mention + body integrity check, new `SEND_STRICT_READBACK`/`SEND_READBACK_TIMEOUT`, redacted warnings; UIA mention-popover selection.
   - Search entry recognition (#94): collapsed `mmui::XHBoxView` on 4.2.2.13.
   - Recursion fix (#95): `_pending_text_ok` infinite recursion.
-- Verification: `tests/` 278/278; offline selftest 598/599 (1 item is the known OCR positional jitter, unrelated to code).
+- Verification: `tests/` 278/278; offline selftest 597/597.
 
 ### v1.3.0.16 (2026-12-30)
 
