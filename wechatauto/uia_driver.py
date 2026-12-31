@@ -922,9 +922,19 @@ class WeChatUIA:
     # ------------------------------------------------------------------ 控件定位
     @staticmethod
     def _search_button(win):
-        """微信 4.1.15 起搜索入口**收起**成一个按钮：Name=「搜索」的 ButtonControl。"""
-        return _find_by(win, lambda c: (c.Name or "").strip() == SEARCH_EDIT_NAME
-                        and "Button" in c.ControlTypeName, max_depth=40)
+        """微信搜索入口**收起**时的可点击控件。
+
+        4.1.15 起是 Name=「搜索」的 ButtonControl；4.2.2.13 实测收起态改为
+        ``mmui::XHBoxView``（GroupControl，Name=「搜索」），点击它之后才会
+        物化出 Name=「搜索」的 EditControl（见 ``_search_box_present``）。
+        """
+        return _find_by(
+            win,
+            lambda c: (c.Name or "").strip() == SEARCH_EDIT_NAME
+            and ("Button" in c.ControlTypeName
+                 or (c.ClassName or "") == "mmui::XHBoxView"),
+            max_depth=40,
+        )
 
     def _search_box_present(self, win):
         """搜索框已经展开时的定位（4.1.13 及以前它常驻）。
