@@ -122,7 +122,7 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
   - 发送安全加固（#93，修复 #90）：`at_member` 打开会话失败即停止、`click_send` 结果如实传递并区分「未提交/已尝试未确认」、@ 标记与正文完整保留核对、新增 `SEND_STRICT_READBACK`/`SEND_READBACK_TIMEOUT` 严格回读、告警脱敏；配套 UIA 成员弹层选择。
   - 搜索入口识别（#94）：4.2.2.13 收起态 `mmui::XHBoxView`。
   - 递归修复（#95）：`_pending_text_ok` 无限递归。
-- 验证：`tests/` 278/278、离线 selftest 598/599（1 项为已知 OCR 抖动，与代码无关）。
+- 验证：`tests/` 278/278、离线 selftest 597/597。
 
 ### v1.3.0.16（2026-12-30）
 
