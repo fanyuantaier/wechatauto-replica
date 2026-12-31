@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.16 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.17 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -250,6 +250,15 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 - Performance: parallel export / first-scan, incremental memory-scan cache
 
 ## 📝 Changelog
+
+### v1.3.0.17 (2026-12-31)
+
+- **Merged community PRs #92/#93/#94/#95**:
+  - WeChat 4.2.2.13 adaptation (#92): `WxParam.BACKGROUND_SEND` background send (off by default), chat/standalone vs read-only record window distinction, message polling and Moments timeline fixes, `dump()` depth 32 + redaction/timeout options.
+  - Send safety hardening (#93, fixes #90): `at_member` stops on open-chat failure, `click_send` results propagated with "not submitted"/"attempted unconfirmed" distinction, @ mention + body integrity check, new `SEND_STRICT_READBACK`/`SEND_READBACK_TIMEOUT`, redacted warnings; UIA mention-popover selection.
+  - Search entry recognition (#94): collapsed `mmui::XHBoxView` on 4.2.2.13.
+  - Recursion fix (#95): `_pending_text_ok` infinite recursion.
+- Verification: `tests/` 278/278; offline selftest 598/599 (1 item is the known OCR positional jitter, unrelated to code).
 
 ### v1.3.0.16 (2026-12-30)
 

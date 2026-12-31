@@ -555,6 +555,7 @@ NOT_A_WRITE = {
     ("moment.py", "MomentCommentDialog", "_init_controls"),
     ("sender.py", "WeChatUI", "open_chat"),              # 回车用于打开会话
     ("sender.py", None, "press_enter"),                  # 原语本身
+    ("uia_driver.py", None, "_layout"),                # 只识别发送按钮标签，不发送
 }
 
 
@@ -1775,6 +1776,7 @@ def t_tree() -> None:
         def __init__(self, cls="", aid="", ctype="", name="", kids=None):
             self.ClassName, self.AutomationId = cls, aid
             self.ControlTypeName, self.Name = ctype, name
+            self.IsOffscreen = False
             self._kids = kids or []
 
         def GetChildren(self):
@@ -1817,14 +1819,14 @@ def t_tree() -> None:
             def _click(_c):
                 clicks.append(1)
                 if flip_after is not None and len(clicks) >= flip_after:
-                    content._kids.append(N(aid="session_list"))
+                    content._kids.append(N(ctype="ListControl", aid="session_list"))
                 return True
             uu = WeChatUIA.__new__(WeChatUIA)
             uu._win, uu._click_ctrl = root, _click
             uu._find_main = lambda: root
             return uu.back_to_chat_tab(settle=0.0, **kw), len(clicks)
 
-        ok, n = run(*mk([N(aid="session_list")]))
+        ok, n = run(*mk([N(ctype="ListControl", aid="session_list")]))
         check("会话列表本来就在 → 一点都不点（旧写法会先无条件点一下，把用户开着的会话切走）",
               ok is True and n == 0, "点了 %d 次" % n)
         ok, n = run(*mk([N(ctype="EditControl", name=ud.SEARCH_EDIT_NAME)]))

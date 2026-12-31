@@ -49,7 +49,7 @@ discovery still selects main windows, with existing HWND/PID checks preserved.
 本项目复刻上游 wxauto 项目，目标是实现对当前微信 4.x Windows 客户端的自动化
 （读取消息、发送消息、媒体下载、朋友圈），非网页版，直接操作本机客户端。
 
-> 当前版本：1.3.0.16
+> 当前版本：1.3.0.17
 >
 > **兼容范围**：Windows 10/11 ｜ Python 3.9+（已在 3.12 验证）｜ 微信 **4.1.12+**（已在 4.1.15.53 / 4.2.0.11 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16 验证）
 > （数据库读取路线对微信版本不敏感；坐标+OCR 发送路线依赖 4.1.12+ 自绘渲染
@@ -114,6 +114,15 @@ wechatauto 朋友圈 --me              # 看自己发的朋友圈
 ---
 
 ## 版本记录
+
+### v1.3.0.17（2026-12-31）
+
+- **合并社区 PR #92/#93/#94/#95**：
+  - 微信 4.2.2.13 适配（#92）：`WxParam.BACKGROUND_SEND` 后台发送（默认关闭）、会话/独立聊天窗与只读记录窗区分、消息轮询与朋友圈时间线定位修正、`dump()` 深度 32 + 脱敏/超时选项。
+  - 发送安全加固（#93，修复 #90）：`at_member` 打开会话失败即停止、`click_send` 结果如实传递并区分「未提交/已尝试未确认」、@ 标记与正文完整保留核对、新增 `SEND_STRICT_READBACK`/`SEND_READBACK_TIMEOUT` 严格回读、告警脱敏；配套 UIA 成员弹层选择。
+  - 搜索入口识别（#94）：4.2.2.13 收起态 `mmui::XHBoxView`。
+  - 递归修复（#95）：`_pending_text_ok` 无限递归。
+- 验证：`tests/` 278/278、离线 selftest 598/599（1 项为已知 OCR 抖动，与代码无关）。
 
 ### v1.3.0.16（2026-12-30）
 
@@ -1230,7 +1239,7 @@ quick_send_file(r'D:\资料\报告.pdf', '文件传输助手')
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.16 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
+> **Current version:** 1.3.0.17 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52 / 4.2.1.57 / 4.2.2.16)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
